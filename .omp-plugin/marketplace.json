@@ -1,0 +1,17 @@
+{
+	"name": "antigravity-omp",
+	"owner": { "name": "them4d" },
+	"metadata": {
+		"description": "Antigravity provider for omp"
+	},
+	"plugins": [
+		{
+			"name": "antigravity",
+			"description": "Run omp on your Antigravity (agy) account.",
+			"version": "0.1.0",
+			"source": "./plugins/antigravity",
+			"homepage": "https://github.com/them4d/antigravity-omp",
+			"category": "development"
+		}
+	]
+}

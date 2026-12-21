@@ -3,4 +3,4 @@ __pycache__/
 .pytest_cache/
 
 # Helper binaries: built by helper/build.sh or downloaded from the release pinned in helper.lock.json.
-.omp/extensions/antigravity-direct/bin/
+plugins/antigravity/bin/

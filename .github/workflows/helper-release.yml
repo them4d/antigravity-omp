@@ -5,8 +5,8 @@ on:
     branches: [main]
     paths:
       - .github/workflows/helper-release.yml
-      - .omp/extensions/antigravity-direct/helper/**
-      - .omp/extensions/antigravity-direct/helper.lock.json
+      - plugins/antigravity/helper/**
+      - plugins/antigravity/helper.lock.json
   workflow_dispatch:
 
 permissions:
@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: .omp/extensions/antigravity-direct
+        working-directory: plugins/antigravity
     steps:
       - uses: actions/checkout@v4
 

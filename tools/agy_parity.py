@@ -33,7 +33,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EXTENSION_PATH = REPO_ROOT / ".omp" / "extensions" / "antigravity-direct" / "index.ts"
+EXTENSION_PATH = REPO_ROOT / "plugins" / "antigravity" / "index.ts"
 PROMPT = "Reply with exactly PONG."
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 # Paths agy routes differently once CLOUD_CODE_URL is overridden (AICode/ACL traffic).

@@ -30,7 +30,9 @@ without spawning the `agy` CLI, while keeping omp's own agent features intact.
 ## Deliverable layout
 
 ```
-.omp/extensions/antigravity-direct/
+.omp-plugin/marketplace.json  omp marketplace catalog: plugin "antigravity" -> ./plugins/antigravity
+plugins/antigravity/
+  package.json             plugin manifest (`omp.extensions: ["./index.ts"]`, version)
   index.ts                 omp extension: provider "antigravity", API "antigravity-ccpa"
   agy-system-prompt.txt    static prefix of agy 1.6.1 system prompt (ends at </cli_overrides>)
   helper.lock.json         release tag + sha256 of each helper binary (written by build.sh)
@@ -46,10 +48,16 @@ tools/agy_parity.py        opt-in wire diff: installed agy vs omp+helper, both o
 tests/test_antigravity_direct.py       offline unittest suite
 ```
 
-The extension is project-local (auto-discovered when cwd is this directory). For
-other users, package `index.ts` + `agy-system-prompt.txt` + `helper.lock.json` as
-an omp extension/plugin; the helper is fetched on first use. Linux helpers are
-static (`CGO_ENABLED=0`) so they cover omp's glibc and musl targets.
+Users install it from the marketplace: `/marketplace add them4d/antigravity-omp`,
+then `/marketplace install antigravity@antigravity-omp`. The plugin cache has no
+`bin/`, so the helper is downloaded on first use. omp does not auto-load the
+plugin when its cwd is this repo; load it explicitly with
+`omp --no-extensions -e plugins/antigravity/index.ts`. Linux helpers are static
+(`CGO_ENABLED=0`) so they cover omp's glibc and musl targets.
+
+When you change anything users install, bump `version` in both
+`plugins/antigravity/package.json` and `.omp-plugin/marketplace.json`.
+`/marketplace upgrade` only reinstalls when the catalog version changes.
 
 ## Helper distribution
 
@@ -300,14 +308,17 @@ and from then on adds `datacollection_opt_in=false; telemetry_force_disabled=tru
 to its real User-Agent. The lever warns when that file exists; delete it to
 restore agy.
 
-## Dev hazard: omp in this directory boots the helper live
+## Dev hazard: any omp that loads the plugin boots the helper live
 
-omp auto-discovers `.omp/extensions/antigravity-direct` when its cwd is this
-repo and calls `fetchDynamicModels` at startup, so the helper runs agy's boot
-sequence against Google with the real credential (observed once: an omp session
-started here at startup wrote a real roster into `models.db`). Start omp in
-this repo only with `--no-extensions` or with `AGY_DIRECT_ENDPOINT`,
-`AGY_DIRECT_AICODE_ENDPOINT` and `AGY_DIRECT_TOKEN` pointing at a mock.
+Wherever omp loads the extension (marketplace install, `-e`), it calls
+`fetchDynamicModels` at startup, so the helper runs agy's boot sequence against
+Google with the real credential. The extension used to live in
+`.omp/extensions/`, where omp auto-loaded it from this repo's cwd; that once
+sent a real boot from a dev session. The plugin now lives in
+`plugins/antigravity/`, which omp never auto-loads. When you load it in
+development, set `AGY_DIRECT_ENDPOINT`, `AGY_DIRECT_AICODE_ENDPOINT`, and
+`AGY_DIRECT_TOKEN` to a mock. Do not install the marketplace plugin into your
+own omp while developing unless you mean to go live.
 
 ## Residual risks / known gaps
 

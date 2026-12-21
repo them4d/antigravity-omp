@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-EXTENSION_DIR = REPO_ROOT / ".omp" / "extensions" / "antigravity-direct"
+EXTENSION_DIR = REPO_ROOT / "plugins" / "antigravity"
 EXTENSION_PATH = EXTENSION_DIR / "index.ts"
 HELPER_LOCK_PATH = EXTENSION_DIR / "helper.lock.json"
 OMP_BIN = os.environ.get("OMP_BIN", "omp")
@@ -549,10 +549,9 @@ class OmpSandbox:
         return results
 
     def run_models_find(self, needle: str = "antigravity", timeout: int = 30) -> subprocess.CompletedProcess[str]:
-        # `omp models` discovers the project extension from cwd/.omp/extensions;
-        # the active agent directory stays isolated, so no user config or cache is read.
+        # The active agent directory stays isolated, so no user config or cache is read.
         return subprocess.run(
-            [OMP_BIN, "models", "find", needle],
+            [OMP_BIN, "models", "find", needle, "--no-extensions", "-e", str(EXTENSION_PATH)],
             cwd=str(REPO_ROOT),
             env=self.env(),
             capture_output=True,
@@ -568,8 +567,8 @@ class AntigravityDirectTests(unittest.TestCase):
         helper = locked_helper()
         if helper is None:
             self.skipTest(
-                "no helper in .omp/extensions/antigravity-direct/bin/ matching helper.lock.json; "
-                "run .omp/extensions/antigravity-direct/helper/build.sh"
+                "no helper in plugins/antigravity/bin/ matching helper.lock.json; "
+                "run plugins/antigravity/helper/build.sh"
             )
         self.helper = helper
 
