@@ -596,6 +596,23 @@ func (s *service) roster(ctx context.Context, endpoint, project string) (string,
 	return string(data), nil
 }
 
+func (s *service) quota(ctx context.Context, endpoint, project string) (string, error) {
+	body, _ := json.Marshal(map[string]string{"project": project})
+	resp, err := s.send(ctx, http.MethodPost, endpoint+"/v1internal:retrieveUserQuotaSummary", body)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("retrieveUserQuotaSummary failed: HTTP %d: %s", resp.StatusCode, readErrorText(resp))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
 var streamCancels sync.Map
 
 func (s *service) handleStream(ctx context.Context, m inMsg) {
@@ -672,6 +689,21 @@ func (s *service) handle(ctx context.Context, m inMsg) {
 			return
 		}
 		raw, err := s.roster(reqCtx, endpoint, project)
+		if err != nil {
+			emitError(m.ID, 0, err.Error())
+			return
+		}
+		emit(map[string]any{"id": m.ID, "type": "result", "raw": raw})
+	case "quota":
+		reqCtx, cancel := context.WithTimeout(ctx, cloudOpTimeout)
+		defer cancel()
+		endpoint := normalizeEndpoint(m.Endpoint)
+		project, err := s.ensureProject(reqCtx, endpoint)
+		if err != nil {
+			emitError(m.ID, 0, err.Error())
+			return
+		}
+		raw, err := s.quota(reqCtx, endpoint, project)
 		if err != nil {
 			emitError(m.ID, 0, err.Error())
 			return

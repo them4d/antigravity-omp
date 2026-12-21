@@ -948,21 +948,90 @@ function addGoogleUsage(earlier: Record<string, any>, segment: Record<string, an
 	return sum;
 }
 
-function mapUsage(metadata: any): any {
+interface TokenCostRates {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+}
+
+interface EffectiveRateCard extends TokenCostRates {
+	effectiveFrom: number;
+}
+
+interface ModelCostWithSchedule extends TokenCostRates {
+	timeBased?: {
+		offPeakMultiplier: number;
+		peakWindows: Array<{ weekdays: number[]; startMinute: number; endMinute: number }>;
+		effectiveRates?: EffectiveRateCard[];
+	};
+}
+
+function resolveEffectiveCost(cost: ModelCostWithSchedule, timestamp?: number): TokenCostRates {
+	const effectiveRates = cost.timeBased?.effectiveRates;
+	if (!Array.isArray(effectiveRates) || effectiveRates.length === 0 || timestamp === undefined) {
+		return cost;
+	}
+	let resolved: TokenCostRates = cost;
+	let bestFrom = -Infinity;
+	for (const rate of effectiveRates) {
+		const from = typeof rate?.effectiveFrom === "number" ? rate.effectiveFrom : Number.NaN;
+		if (Number.isFinite(from) && from <= timestamp && from >= bestFrom) {
+			bestFrom = from;
+			resolved = rate;
+		}
+	}
+	return resolved;
+}
+
+function computeCost(
+	model: unknown,
+	input: number,
+	output: number,
+	cacheRead: number,
+	cacheWrite: number,
+	timestamp?: number,
+): { input: number; output: number; cacheRead: number; cacheWrite: number; total: number } {
+	if (
+		typeof model !== "object" ||
+		model === null ||
+		!("cost" in model) ||
+		typeof model.cost !== "object" ||
+		model.cost === null
+	) {
+		return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+	}
+	const rates = resolveEffectiveCost(model.cost as ModelCostWithSchedule, timestamp);
+	const inputCost = (Number(rates.input || 0) / 1_000_000) * input;
+	const outputCost = (Number(rates.output || 0) / 1_000_000) * output;
+	const cacheReadCost = (Number(rates.cacheRead || 0) / 1_000_000) * cacheRead;
+	const cacheWriteCost = (Number(rates.cacheWrite || 0) / 1_000_000) * cacheWrite;
+	return {
+		input: inputCost,
+		output: outputCost,
+		cacheRead: cacheReadCost,
+		cacheWrite: cacheWriteCost,
+		total: inputCost + outputCost + cacheReadCost + cacheWriteCost,
+	};
+}
+
+function mapUsage(metadata: Record<string, unknown> | undefined, model?: unknown, timestamp?: number) {
 	const candidates = Number(metadata?.candidatesTokenCount || 0);
 	const thinking = Number(metadata?.thoughtsTokenCount || 0);
 	const total = Number(metadata?.totalTokenCount || 0);
 	const prompt = Number(metadata?.promptTokenCount || Math.max(0, total - candidates - thinking));
 	const cacheRead = Math.min(Number(metadata?.cachedContentTokenCount || 0), prompt);
+	const input = prompt - cacheRead;
+	const output = candidates + thinking;
 	return {
-		input: prompt - cacheRead,
-		output: candidates + thinking,
+		input,
+		output,
 		cacheRead,
 		cacheWrite: 0,
 		totalTokens: total,
 		...(thinking > 0 ? { reasoningTokens: thinking } : {}),
 		...(metadata?.contextTokenCount !== undefined ? { contextTokens: metadata.contextTokenCount } : {}),
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		cost: computeCost(model, input, output, cacheRead, 0, timestamp),
 	};
 }
 
@@ -1178,6 +1247,8 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 			currentSegmentUsage = response.usageMetadata;
 			output.usage = mapUsage(
 				earlierUsageRaw ? addGoogleUsage(earlierUsageRaw, currentSegmentUsage) : currentSegmentUsage,
+				model,
+				output.timestamp,
 			);
 		}
 	};
@@ -1290,6 +1361,24 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 // Provider registration
 // ---------------------------------------------------------------------------
 
+interface ModelCost {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	timeBased?: {
+		offPeakMultiplier: number;
+		peakWindows: Array<{ weekdays: number[]; startMinute: number; endMinute: number }>;
+		effectiveRates?: Array<{
+			effectiveFrom: number;
+			input: number;
+			output: number;
+			cacheRead: number;
+			cacheWrite: number;
+		}>;
+	};
+}
+
 interface ModelDefinition {
 	id: string;
 	name: string;
@@ -1299,7 +1388,14 @@ interface ModelDefinition {
 	maxTokens: number;
 	reasoning: boolean;
 	input?: ("text" | "image")[];
+	cost: ModelCost;
 }
+
+// API-equivalent list prices (USD per 1M tokens) for models served on the
+// Antigravity plan. Google's subscription quota covers requests, so models
+// also declare pricingStatus: "included".
+const EARLIEST_EFFECTIVE_FROM = -8_640_000_000_000_000;
+const GEMINI_38_FLASH_STANDARD_FROM = Date.parse("2027-01-01T08:00:00Z");
 
 const MODEL_DEFS: ModelDefinition[] = [
 	{
@@ -1310,6 +1406,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1048576,
 		maxTokens: 262144,
 		reasoning: true,
+		cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
 	},
 	{
 		id: "gemini-4-argon",
@@ -1319,6 +1416,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1048576,
 		maxTokens: 65536,
 		reasoning: true,
+		cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 0 },
 	},
 	{
 		id: "gemini-4-hydrogen",
@@ -1328,6 +1426,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1048576,
 		maxTokens: 262144,
 		reasoning: true,
+		cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
 	},
 	{
 		id: "gemini-4-neon",
@@ -1337,6 +1436,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1048576,
 		maxTokens: 262144,
 		reasoning: true,
+		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
 	},
 	{
 		id: "gemini-helium",
@@ -1346,6 +1446,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1048576,
 		maxTokens: 262144,
 		reasoning: true,
+		cost: { input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 },
 	},
 	{
 		id: "gemini-3.8-flash",
@@ -1355,6 +1456,20 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1048576,
 		maxTokens: 65536,
 		reasoning: true,
+		cost: {
+			input: 0.75,
+			output: 3.75,
+			cacheRead: 0.075,
+			cacheWrite: 0,
+			timeBased: {
+				offPeakMultiplier: 1,
+				peakWindows: [],
+				effectiveRates: [
+					{ effectiveFrom: EARLIEST_EFFECTIVE_FROM, input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 },
+					{ effectiveFrom: GEMINI_38_FLASH_STANDARD_FROM, input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0 },
+				],
+			},
+		},
 	},
 	{
 		id: "claude-opus-5-5",
@@ -1364,6 +1479,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1000000,
 		maxTokens: 128000,
 		reasoning: true,
+		cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
 	},
 	{
 		id: "claude-sonnet-5-5",
@@ -1373,6 +1489,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		contextWindow: 1000000,
 		maxTokens: 128000,
 		reasoning: true,
+		cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
 	},
 	{
 		id: "gpt-oss-120b-medium",
@@ -1382,6 +1499,7 @@ const MODEL_DEFS: ModelDefinition[] = [
 		maxTokens: 32768,
 		reasoning: false,
 		input: ["text"],
+		cost: { input: 0.03, output: 0.15, cacheRead: 0, cacheWrite: 0 },
 	},
 ];
 
@@ -1396,6 +1514,16 @@ function buildProviderModels(): any[] {
 						effortRouting: Object.fromEntries(def.efforts.map(e => [e, `${def.id}-${EFFORT_SUFFIX[e] || e}`])),
 					}
 				: undefined;
+		const effective = resolveEffectiveCost(def.cost, Date.now());
+		const cost: ModelCost = def.cost.timeBased
+			? {
+					input: effective.input,
+					output: effective.output,
+					cacheRead: effective.cacheRead,
+					cacheWrite: effective.cacheWrite,
+					timeBased: def.cost.timeBased,
+				}
+			: { ...def.cost };
 		return {
 			id: def.id,
 			name: def.name,
@@ -1403,7 +1531,8 @@ function buildProviderModels(): any[] {
 			reasoning: def.reasoning,
 			...(thinking ? { thinking } : {}),
 			input: def.input || ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			cost,
+			pricingStatus: "included",
 			contextWindow: def.contextWindow,
 			maxTokens: def.maxTokens,
 		};
@@ -1476,11 +1605,146 @@ async function fetchDynamicRosterModels(): Promise<any[]> {
 				: {}),
 			input: family.entries.some(entry => entry.supportsImages === false) ? ["text"] : ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			pricingStatus: "included",
 			contextWindow: 1048576,
 			maxTokens,
 		});
 	}
 	return models;
+}
+
+const HOUR_MS = 60 * 60 * 1000;
+const WEEK_MS = 7 * 24 * HOUR_MS;
+
+function quotaWindowMeta(rawWindow: unknown, bucketId: string): { id?: string; label: string; durationMs?: number } {
+	const w = typeof rawWindow === "string" ? rawWindow.trim().toLowerCase() : "";
+	if (w === "5h" || (!w && bucketId.endsWith("-5h"))) {
+		return { id: "5h", label: "5 Hour", durationMs: 5 * HOUR_MS };
+	}
+	if (w === "weekly" || w === "7d" || (!w && bucketId.endsWith("-weekly"))) {
+		return { id: "7d", label: "Weekly", durationMs: WEEK_MS };
+	}
+	return { ...(w ? { id: w } : {}), label: w || "Quota" };
+}
+
+function quotaTierFromGroup(groupName: string | undefined, bucketId: string): string | undefined {
+	if (groupName) {
+		const trimmed = groupName.replace(/\s+models?$/i, "").trim();
+		if (trimmed) return trimmed;
+	}
+	const dash = bucketId.indexOf("-");
+	return dash > 0 ? bucketId.slice(0, dash) : undefined;
+}
+
+interface ParsedUsageLimit {
+	id: string;
+	label: string;
+	scope: { provider: string; tier?: string; windowId?: string };
+	window: { id: string; label: string; durationMs?: number; resetsAt?: number };
+	amount: {
+		used: number;
+		limit: number;
+		remaining: number;
+		usedFraction: number;
+		remainingFraction: number;
+		unit: "percent";
+	};
+	status: "ok" | "warning" | "exhausted";
+}
+
+interface ParsedUsageReport {
+	provider: string;
+	fetchedAt: number;
+	limits: ParsedUsageLimit[];
+	notes?: string[];
+}
+
+function parseQuotaSummary(payload: unknown, fetchedAt: number): ParsedUsageReport | null {
+	if (typeof payload !== "object" || payload === null) return null;
+	const groups = "groups" in payload && Array.isArray(payload.groups) ? payload.groups : [];
+	const limits: ParsedUsageLimit[] = [];
+	for (const group of groups) {
+		if (typeof group !== "object" || group === null) continue;
+		const groupName =
+			"displayName" in group && typeof group.displayName === "string" && group.displayName.trim()
+				? group.displayName.trim()
+				: undefined;
+		const buckets = "buckets" in group && Array.isArray(group.buckets) ? group.buckets : [];
+		const groupLimits: ParsedUsageLimit[] = [];
+		for (const bucket of buckets) {
+			if (typeof bucket !== "object" || bucket === null) continue;
+			const bucketId =
+				"bucketId" in bucket && typeof bucket.bucketId === "string" && bucket.bucketId.trim()
+					? bucket.bucketId.trim()
+					: undefined;
+			if (!bucketId) continue;
+			const resetsAtRaw =
+				"resetTime" in bucket && typeof bucket.resetTime === "string" && bucket.resetTime.trim()
+					? Date.parse(bucket.resetTime)
+					: Number.NaN;
+			const resetsAt = Number.isFinite(resetsAtRaw) ? resetsAtRaw : undefined;
+			let remainingFraction: number | undefined;
+			if (
+				"remainingFraction" in bucket &&
+				typeof bucket.remainingFraction === "number" &&
+				Number.isFinite(bucket.remainingFraction)
+			) {
+				remainingFraction = Math.min(Math.max(bucket.remainingFraction, 0), 1);
+			} else if (resetsAt !== undefined) {
+				// Proto3 omits float64 0; a bucket with resetTime and no remainingFraction is exhausted.
+				remainingFraction = 0;
+			} else {
+				continue;
+			}
+			const usedFraction = Math.min(Math.max(1 - remainingFraction, 0), 1);
+			const usedPercent = usedFraction * 100;
+			const win = quotaWindowMeta("window" in bucket ? bucket.window : undefined, bucketId);
+			const tier = quotaTierFromGroup(groupName, bucketId);
+			const bucketDisplayName =
+				"displayName" in bucket && typeof bucket.displayName === "string" && bucket.displayName.trim()
+					? bucket.displayName.trim()
+					: undefined;
+			const label = groupName || bucketDisplayName || bucketId;
+			const status = usedFraction >= 1 ? "exhausted" : usedFraction >= 0.9 ? "warning" : "ok";
+			groupLimits.push({
+				id: bucketId,
+				label,
+				scope: {
+					provider: PROVIDER_ID,
+					...(tier ? { tier } : {}),
+					...(win.id ? { windowId: win.id } : {}),
+				},
+				window: {
+					id: win.id || bucketId,
+					label: win.label,
+					...(win.durationMs !== undefined ? { durationMs: win.durationMs } : {}),
+					...(resetsAt !== undefined ? { resetsAt } : {}),
+				},
+				amount: {
+					used: usedPercent,
+					limit: 100,
+					remaining: Math.max(0, 100 - usedPercent),
+					usedFraction,
+					remainingFraction,
+					unit: "percent",
+				},
+				status,
+			});
+		}
+		groupLimits.sort((a, b) => (a.window.durationMs ?? Infinity) - (b.window.durationMs ?? Infinity));
+		limits.push(...groupLimits);
+	}
+	if (limits.length === 0) return null;
+	const notes =
+		"description" in payload && typeof payload.description === "string" && payload.description.trim()
+			? [payload.description.trim()]
+			: undefined;
+	return {
+		provider: PROVIDER_ID,
+		fetchedAt,
+		limits,
+		...(notes ? { notes } : {}),
+	};
 }
 
 export default function antigravityDirectExtension(pi: any): void {
@@ -1517,6 +1781,24 @@ export default function antigravityDirectExtension(pi: any): void {
 			} catch {
 				return [];
 			}
+		},
+		usage: {
+			id: PROVIDER_ID,
+			cacheVersion: 1,
+			validatesCredentials: false,
+			async fetchUsage(params: { signal?: AbortSignal }): Promise<ParsedUsageReport | null> {
+				try {
+					const raw: unknown = await helper.request("quota", { endpoint: endpoint() }, undefined, params?.signal);
+					const rawText =
+						typeof raw === "object" && raw !== null && "raw" in raw && typeof raw.raw === "string"
+							? raw.raw
+							: "{}";
+					const payload: unknown = JSON.parse(rawText);
+					return parseQuotaSummary(payload, Date.now());
+				} catch {
+					return null;
+				}
+			},
 		},
 	});
 }

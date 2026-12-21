@@ -189,10 +189,12 @@ class MockCloud:
         roster: dict | None = None,
         stream: Callable[[int, dict], str | tuple[int, str]] | None = None,
         load_code_assist_script: list[tuple[int, dict]] | None = None,
+        quota_summary: dict | None = None,
     ) -> None:
         self.roster = roster if roster is not None else make_roster()
         self.stream = stream
         self.load_code_assist_script = list(load_code_assist_script or [])
+        self.quota_summary = quota_summary if quota_summary is not None else {"groups": []}
         self.lock = threading.Lock()
         self.requests: list[dict] = []
         self.stream_requests: list[dict] = []
@@ -274,6 +276,8 @@ class MockCloud:
                         ).encode()
                 elif "fetchAvailableModels" in path:
                     out = json.dumps(cloud.roster).encode()
+                elif "retrieveUserQuotaSummary" in path:
+                    out = json.dumps(cloud.quota_summary).encode()
                 elif "streamGenerateContent" in path:
                     produced = PONG_STREAM if cloud.stream is None else cloud.stream(entry["stream_index"], entry["body"] or {})
                     if isinstance(produced, tuple):
@@ -554,6 +558,35 @@ class OmpSandbox:
         # The active agent directory stays isolated, so no user config or cache is read.
         return subprocess.run(
             [OMP_BIN, "models", "find", needle, "--no-extensions", "-e", str(EXTENSION_PATH)],
+            cwd=str(REPO_ROOT),
+            env=self.env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def run_models_json(self, provider: str = "antigravity", timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [OMP_BIN, "models", provider, "--json", "--no-extensions", "-e", str(EXTENSION_PATH)],
+            cwd=str(REPO_ROOT),
+            env=self.env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def run_usage_json(self, provider: str = "antigravity", timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                OMP_BIN,
+                "usage",
+                "--json",
+                "--provider",
+                provider,
+                "--no-extensions",
+                "-e",
+                str(EXTENSION_PATH),
+            ],
             cwd=str(REPO_ROOT),
             env=self.env(),
             capture_output=True,
@@ -1208,6 +1241,145 @@ class AntigravityDirectTests(unittest.TestCase):
         self.assertIn("sha256", result.stdout + result.stderr)
         self.assertEqual(cached, [])
         self.assertIn(release.path, release.hits)
+
+    def test_models_expose_pricing_and_status(self) -> None:
+        with MockCloud() as cloud, OmpSandbox(cloud) as box:
+            result = box.run_models_json("antigravity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            by_id = {model["id"]: model for model in payload["models"]}
+            self.assertEqual(by_id["gemini-4-neon"]["cost"]["input"], 3)
+            self.assertEqual(by_id["gemini-4-neon"]["cost"]["output"], 15)
+            self.assertEqual(by_id["gemini-4-neon"]["cost"]["cacheRead"], 0.15)
+            self.assertEqual(by_id["gemini-4-carbon"]["cost"]["input"], 4)
+            self.assertEqual(by_id["gemini-4-carbon"]["cost"]["output"], 20)
+            self.assertEqual(by_id["claude-opus-5-5"]["cost"]["cacheWrite"], 5)
+            self.assertEqual(by_id["claude-sonnet-5-5"]["cost"]["cacheRead"], 0.1)
+            self.assertEqual(by_id["gpt-oss-120b-medium"]["cost"]["input"], 0.03)
+            # omp reports "fixed" whenever any token price leg is non-zero.
+            self.assertEqual(by_id["gemini-4-neon"].get("pricingStatus"), "fixed")
+            flash = by_id["gemini-3.8-flash"]
+            # Gemini 3.8 Flash moves from intro ($0.75/$3.75/$0.075) to standard on 2027-01-01T08:00:00Z.
+            if time.time() >= 1798790400:
+                self.assertEqual(flash["cost"]["input"], 1.5)
+                self.assertEqual(flash["cost"]["output"], 7.5)
+                self.assertEqual(flash["cost"]["cacheRead"], 0.15)
+            else:
+                self.assertEqual(flash["cost"]["input"], 0.75)
+                self.assertEqual(flash["cost"]["output"], 3.75)
+                self.assertEqual(flash["cost"]["cacheRead"], 0.075)
+
+    def test_stream_usage_computes_cost(self) -> None:
+        usage_stream = text_response(
+            "COSTED",
+            usage={
+                "promptTokenCount": 1000,
+                "cachedContentTokenCount": 400,
+                "candidatesTokenCount": 200,
+                "thoughtsTokenCount": 100,
+                "totalTokenCount": 1300,
+            },
+        )
+        with MockCloud(stream=lambda _n, _b: usage_stream) as cloud, OmpSandbox(cloud) as box:
+            frames = box.run_rpc(
+                "antigravity/gemini-4-neon",
+                [
+                    {"type": "prompt", "message": "Reply with COSTED."},
+                    {"type": "get_messages"},
+                ],
+            )
+            messages = frames[1]["data"]["messages"]
+            assistant = next(msg for msg in messages if msg.get("role") == "assistant")
+            usage = assistant["usage"]
+            self.assertEqual(usage["input"], 600)
+            self.assertEqual(usage["cacheRead"], 400)
+            self.assertEqual(usage["output"], 300)
+            self.assertEqual(usage["reasoningTokens"], 100)
+            self.assertAlmostEqual(usage["cost"]["input"], 0.0018, places=9)
+            self.assertAlmostEqual(usage["cost"]["cacheRead"], 0.00006, places=9)
+            self.assertAlmostEqual(usage["cost"]["output"], 0.0045, places=9)
+            self.assertEqual(usage["cost"]["cacheWrite"], 0)
+            self.assertAlmostEqual(usage["cost"]["total"], 0.00636, places=9)
+
+    def test_usage_reports_quota_windows(self) -> None:
+        quota_summary = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "window": "weekly",
+                            "resetTime": "2026-12-28T15:00:00Z",
+                            "remainingFraction": 0.75,
+                        },
+                        {
+                            "bucketId": "gemini-5h",
+                            "displayName": "Five Hour Limit Remaining",
+                            "window": "5h",
+                            "resetTime": "2026-12-21T20:00:00Z",
+                            "remainingFraction": 0.4,
+                        },
+                    ],
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        {
+                            "bucketId": "3p-weekly",
+                            "window": "weekly",
+                            "resetTime": "2026-12-28T15:00:00Z",
+                        },
+                        {
+                            "bucketId": "3p-5h",
+                            "window": "5h",
+                            "remainingFraction": 1,
+                        },
+                    ],
+                },
+            ],
+            "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+        }
+        with MockCloud(quota_summary=quota_summary) as cloud, OmpSandbox(cloud) as box:
+            result = box.run_usage_json("antigravity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            reports = payload["reports"]
+            self.assertEqual(len(reports), 1)
+            report = reports[0]
+            self.assertEqual(report["provider"], "antigravity")
+            self.assertEqual(
+                report["notes"],
+                ["Within each group, models share a weekly limit and a 5-hour limit."],
+            )
+            limits = {entry["id"]: entry for entry in report["limits"]}
+            self.assertEqual(
+                [entry["id"] for entry in report["limits"]],
+                ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"],
+            )
+            self.assertAlmostEqual(limits["gemini-5h"]["amount"]["used"], 60.0, places=6)
+            self.assertAlmostEqual(limits["gemini-5h"]["amount"]["remainingFraction"], 0.4, places=6)
+            self.assertEqual(limits["gemini-5h"]["status"], "ok")
+            self.assertEqual(limits["gemini-5h"]["scope"]["tier"], "Gemini")
+            self.assertAlmostEqual(limits["gemini-weekly"]["amount"]["used"], 25.0, places=6)
+            self.assertEqual(limits["gemini-weekly"]["window"]["id"], "7d")
+            # Proto3 omits float64 0; resetTime without remainingFraction means exhausted.
+            self.assertEqual(limits["3p-weekly"]["amount"]["used"], 100.0)
+            self.assertEqual(limits["3p-weekly"]["amount"]["remainingFraction"], 0)
+            self.assertEqual(limits["3p-weekly"]["status"], "exhausted")
+            self.assertEqual(limits["3p-weekly"]["scope"]["tier"], "Claude and GPT")
+            self.assertNotEqual(limits["3p-weekly"]["scope"]["tier"], limits["gemini-weekly"]["scope"]["tier"])
+            self.assertEqual(limits["3p-5h"]["amount"]["used"], 0.0)
+
+            quota_reqs = [
+                req for req in cloud.requests if req["host"] == "cloud" and "retrieveUserQuotaSummary" in req["path"]
+            ]
+            self.assertGreaterEqual(len(quota_reqs), 1)
+            headers = quota_reqs[0]["headers"]
+            self.assertEqual([k for k, _ in headers], EXPECTED_HEADER_ORDER)
+            ua = dict(headers)["User-Agent"]
+            self.assertRegex(ua, EXPECTED_UA_RE)
 
 
 if __name__ == "__main__":

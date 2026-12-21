@@ -1,12 +1,12 @@
 {
-  "tag": "helper-8c074e31000a",
+  "tag": "helper-9b7dbfadf2fc",
   "repository": "them4d/antigravity-omp",
   "assets": {
-    "win32-x64": {"name": "agy-direct-helper-win32-x64.exe", "sha256": "fcb070dae5e564b6ba8771e286f2953134d795ef87f629a5c5088048b334c2e3"},
-    "win32-arm64": {"name": "agy-direct-helper-win32-arm64.exe", "sha256": "f04fae09b080a802911a8a741e7cf198a56bfc7c49119a72b23ae3ac5bb6aab5"},
-    "linux-x64": {"name": "agy-direct-helper-linux-x64", "sha256": "8dfafd1892154c49bfd28077a81b24c9689168c839bf968724ad7b2583f76972"},
-    "linux-arm64": {"name": "agy-direct-helper-linux-arm64", "sha256": "0a7a19f36ecb568163c6fd5fbc15bce745372673312ec8847d8734c828f196ea"},
-    "darwin-x64": {"name": "agy-direct-helper-darwin-x64", "sha256": "f342f690d6e890c127aa32e80c1468b0212adc96aa6abe8de50a2d174102cf6c"},
-    "darwin-arm64": {"name": "agy-direct-helper-darwin-arm64", "sha256": "92fc8c39321420714c7dea5e866918a69d31d482c0fe7bdcf908407f0c58094e"}
+    "win32-x64": {"name": "agy-direct-helper-win32-x64.exe", "sha256": "a88a311a3a8e414061459eaa52ce340131729fed804fe93e08beee4cecb2744c"},
+    "win32-arm64": {"name": "agy-direct-helper-win32-arm64.exe", "sha256": "89f1ca07b219f663c1f8c923505772b92d815148349b5d28c62ad42003c6f44e"},
+    "linux-x64": {"name": "agy-direct-helper-linux-x64", "sha256": "45e3afa990f90bca762af9232757ff6afd526947da66f148f4d1c37304a34460"},
+    "linux-arm64": {"name": "agy-direct-helper-linux-arm64", "sha256": "0a19e72db87eed4a62b304bd36697f13264b5134d8bd6fa3a2cd990ee9c84ed3"},
+    "darwin-x64": {"name": "agy-direct-helper-darwin-x64", "sha256": "fe025317c75fd594a7c0b549632ef0d0557cca6bd5e78e9e4c85203c9f128c8e"},
+    "darwin-arm64": {"name": "agy-direct-helper-darwin-arm64", "sha256": "82479625eaa060723339d10162d97f830fb6966a5b3194904b42bb4b06d8230c"}
   }
 }
