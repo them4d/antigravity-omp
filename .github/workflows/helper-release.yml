@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths:
+      - .github/workflows/helper-release.yml
       - .omp/extensions/antigravity-direct/helper/**
       - .omp/extensions/antigravity-direct/helper.lock.json
   workflow_dispatch:
