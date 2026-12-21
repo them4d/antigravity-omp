@@ -7,8 +7,9 @@
  * (including GREASE ECH and the P-384 fallback key share) matches the CLI's.
  *
  * Transport/auth live in a Go 1.28rc1 helper built from ./helper. The helper
- * binary is pinned by sha256 in helper.lock.json and fetched from this repo's
- * GitHub release into bin/ on first use. The helper reads the signed-in agy
+ * binary is pinned by sha256 in helper.lock.json and cached outside the plugin
+ * directory under ~/.omp/cache/antigravity-omp/<tag>/ (or AGY_DIRECT_HELPER_CACHE_DIR)
+ * so plugin upgrades never hit a locked helper binary on Windows. The helper reads the signed-in agy
  * credential from the user's credential store (or the fallback file) and
  * refreshes it with agy's public installed-application OAuth client. No agy CLI
  * process is spawned.
@@ -39,8 +40,9 @@ function endpoint(): string {
 }
 
 // ---------------------------------------------------------------------------
-// Helper binary resolution: AGY_DIRECT_HELPER, else bin/ cache verified against
-// helper.lock.json, else the pinned GitHub release asset.
+// Helper binary resolution: AGY_DIRECT_HELPER, else tag-versioned cache outside
+// the plugin dir (so Windows upgrades never hit a locked helper), else bin/
+// (copied to the cache on Windows), else the pinned GitHub release asset.
 // ---------------------------------------------------------------------------
 
 interface HelperAsset {
@@ -59,6 +61,24 @@ async function fileSha256(file: string): Promise<string | undefined> {
 		return createHash("sha256").update(await fs.promises.readFile(file)).digest("hex");
 	} catch {
 		return undefined;
+	}
+}
+
+async function installHelperBytes(target: string, bytes: Uint8Array, expectedSha256: string): Promise<void> {
+	const dir = path.dirname(target);
+	await fs.promises.mkdir(dir, { recursive: true });
+	const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+	try {
+		await fs.promises.writeFile(temp, bytes);
+		await fs.promises.chmod(temp, 0o755);
+		try {
+			await fs.promises.rename(temp, target);
+		} catch (error) {
+			// Another process installed the asset first and may be running it.
+			if ((await fileSha256(target)) !== expectedSha256) throw error;
+		}
+	} finally {
+		await fs.promises.rm(temp, { force: true });
 	}
 }
 
@@ -82,19 +102,20 @@ async function downloadHelper(lock: HelperLock, asset: HelperAsset, target: stri
 			`antigravity: helper from ${url} has sha256 ${actual}, helper.lock.json pins ${asset.sha256}; ${HELPER_HINT}`,
 		);
 	}
-	await fs.promises.mkdir(HELPER_BIN_DIR, { recursive: true });
-	const temp = path.join(HELPER_BIN_DIR, `.${asset.name}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+	await installHelperBytes(target, bytes, asset.sha256);
+}
+
+async function pruneOldHelperCaches(cacheRoot: string, currentTag: string): Promise<void> {
+	let entries: string[];
 	try {
-		await fs.promises.writeFile(temp, bytes);
-		await fs.promises.chmod(temp, 0o755);
-		try {
-			await fs.promises.rename(temp, target);
-		} catch (error) {
-			// Another process installed the asset first and may be running it.
-			if ((await fileSha256(target)) !== asset.sha256) throw error;
-		}
-	} finally {
-		await fs.promises.rm(temp, { force: true });
+		entries = await fs.promises.readdir(cacheRoot);
+	} catch {
+		return;
+	}
+	for (const entry of entries) {
+		if (entry === currentTag || !entry.startsWith("helper-")) continue;
+		// A live omp session may still hold an older helper open on Windows.
+		await fs.promises.rm(path.join(cacheRoot, entry), { recursive: true, force: true }).catch(() => {});
 	}
 }
 
@@ -110,8 +131,19 @@ async function locateHelper(): Promise<string> {
 	}
 	const asset = lock.assets?.[HELPER_ASSET_KEY];
 	if (!asset) throw new Error(`antigravity: helper.lock.json has no helper for ${HELPER_ASSET_KEY}; ${HELPER_HINT}`);
-	const target = path.join(HELPER_BIN_DIR, asset.name);
-	if ((await fileSha256(target)) !== asset.sha256) await downloadHelper(lock, asset, target);
+	const cacheRoot =
+		process.env.AGY_DIRECT_HELPER_CACHE_DIR || path.join(os.homedir(), ".omp", "cache", "antigravity-omp");
+	const target = path.join(cacheRoot, lock.tag, asset.name);
+	if ((await fileSha256(target)) !== asset.sha256) {
+		const localBin = path.join(HELPER_BIN_DIR, asset.name);
+		if ((await fileSha256(localBin)) === asset.sha256) {
+			if (process.platform !== "win32") return localBin;
+			await installHelperBytes(target, await fs.promises.readFile(localBin), asset.sha256);
+		} else {
+			await downloadHelper(lock, asset, target);
+		}
+	}
+	await pruneOldHelperCaches(cacheRoot, lock.tag);
 	return target;
 }
 

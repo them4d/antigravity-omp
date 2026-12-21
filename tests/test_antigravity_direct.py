@@ -458,7 +458,8 @@ class OmpSandbox:
         assert self.agent_dir is not None
         env = self.cloud.helper_env()
         env["PI_CODING_AGENT_DIR"] = str(self.agent_dir)
-        # Never fall through to GitHub: a helper missing from bin/ fails against the mock.
+        # Keep helper cache isolated from the user's ~/.omp/cache and never fall through to GitHub.
+        env["AGY_DIRECT_HELPER_CACHE_DIR"] = str(self.root / "helper-cache")
         env["AGY_DIRECT_HELPER_BASE_URL"] = self.cloud.endpoint + "/releases"
         env.pop("AGY_DIRECT_HELPER", None)
         env.pop("OMP_PROFILE", None)
@@ -1236,38 +1237,49 @@ class AntigravityDirectTests(unittest.TestCase):
             self.assertIn("gemini-4-neon", result.stdout)
 
     def run_with_downloaded_helper(
-        self, data: bytes
-    ) -> tuple[subprocess.CompletedProcess[str], list[str], str | None, ReleaseServer]:
-        """Runs omp from a copy of the extension with an empty bin/, downloading the helper from `data`."""
+        self, data: bytes, *, seed_stale: bool = False
+    ) -> tuple[subprocess.CompletedProcess[str], list[str], str | None, bool, bool, ReleaseServer]:
+        """Runs omp from a copy of the extension with no bin/, downloading into the isolated tag cache."""
         lock = json.loads(HELPER_LOCK_PATH.read_text(encoding="utf8"))
         asset = helper_asset()
         with MockCloud() as cloud, OmpSandbox(cloud) as box, ReleaseServer(lock["tag"], asset["name"], data) as release:
+            assert box.root is not None
             extension = box.copy_extension_without_bin()
+            cache_root = box.root / "helper-cache"
+            stale_dir = cache_root / "helper-000000000000"
+            if seed_stale:
+                stale_dir.mkdir(parents=True, exist_ok=True)
+                (stale_dir / "old").write_bytes(b"stale")
             box.extra_env["AGY_DIRECT_HELPER_BASE_URL"] = release.base_url
             result = box.run("Reply with exactly PONG.", extra_args=["--thinking", "low"], extension=extension / "index.ts")
-            bin_dir = extension / "bin"
-            cached = sorted(path.name for path in bin_dir.iterdir()) if bin_dir.exists() else []
-            installed = bin_dir / asset["name"]
+            tag_dir = cache_root / lock["tag"]
+            cached = sorted(path.name for path in tag_dir.iterdir()) if tag_dir.exists() else []
+            installed = tag_dir / asset["name"]
             digest = hashlib.sha256(installed.read_bytes()).hexdigest() if installed.exists() else None
-            return result, cached, digest, release
+            return result, cached, digest, (extension / "bin").exists(), stale_dir.exists(), release
 
     def test_helper_downloads_from_release_and_verifies_sha256(self) -> None:
         asset = helper_asset()
-        result, cached, digest, release = self.run_with_downloaded_helper(self.helper.read_bytes())
+        result, cached, digest, bin_exists, stale_exists, release = self.run_with_downloaded_helper(
+            self.helper.read_bytes(), seed_stale=True
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("PONG", result.stdout)
         self.assertEqual(cached, [asset["name"]])
         self.assertEqual(digest, asset["sha256"])
+        self.assertFalse(bin_exists)
+        self.assertFalse(stale_exists)
         self.assertEqual(release.hits, [release.path])
 
     def test_tampered_helper_download_is_rejected(self) -> None:
         tampered = bytearray(self.helper.read_bytes())
         tampered[len(tampered) // 2] ^= 0xFF
-        result, cached, _, release = self.run_with_downloaded_helper(bytes(tampered))
+        result, cached, _, bin_exists, _, release = self.run_with_downloaded_helper(bytes(tampered))
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("PONG", result.stdout)
         self.assertIn("sha256", result.stdout + result.stderr)
         self.assertEqual(cached, [])
+        self.assertFalse(bin_exists)
         self.assertIn(release.path, release.hits)
 
     def test_models_expose_pricing_and_status(self) -> None:

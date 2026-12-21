@@ -79,14 +79,21 @@ When you change anything users install, bump `version` in both
   `helper.lock.json` differs from the committed one (reproducibility gate),
   creates release `<tag>` if missing, and uploads the six assets (`--clobber`,
   so reruns are idempotent).
-- `index.ts` resolves the helper once per process, in order:
+- `index.ts` resolves the helper once per process, in order (cache root is
+  `AGY_DIRECT_HELPER_CACHE_DIR` or `~/.omp/cache/antigravity-omp`, keeping the
+  plugin dir free of running binaries so Windows upgrades don't hit `EPERM`):
   1. `AGY_DIRECT_HELPER` (explicit path, used as is);
-  2. `bin/<asset>` if its sha256 equals the lock;
-  3. download `${AGY_DIRECT_HELPER_BASE_URL || https://github.com/<repository>/releases/download}/<tag>/<asset>`,
-     verify sha256, write a unique temp file in `bin/`, chmod 755, rename into
-     place (if another process won the rename, re-verify and use its file).
-     A hash mismatch is an error and leaves nothing behind. Concurrent callers
-     share one download. Errors name `helper/build.sh` and `AGY_DIRECT_HELPER`.
+  2. `<cacheRoot>/<tag>/<asset>` if its sha256 equals the lock;
+  3. `bin/<asset>` if its sha256 equals the lock (copied into
+     `<cacheRoot>/<tag>/<asset>` on Windows so `bin/` is never locked);
+  4. download `${AGY_DIRECT_HELPER_BASE_URL || https://github.com/<repository>/releases/download}/<tag>/<asset>`,
+     verify sha256, write a unique temp file in `<cacheRoot>/<tag>/`, chmod 755,
+     rename into place (if another process won the rename, re-verify and use its
+     file). A hash mismatch is an error and leaves nothing behind. Concurrent
+     callers share one download. Errors name `helper/build.sh` and
+     `AGY_DIRECT_HELPER`.
+  After resolving a cached/downloaded helper, older `helper-*` tag directories
+  under `<cacheRoot>` are pruned best-effort (ignoring lock errors).
   The download goes to GitHub only, never to Google.
 
 ## Protocol/parity facts (agy 1.6.1, captured offline)
