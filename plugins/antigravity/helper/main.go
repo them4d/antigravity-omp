@@ -21,22 +21,25 @@ import (
 )
 
 const (
-	defaultEndpoint       = "https://daily-cloudcode-pa.googleapis.com"
-	defaultAicodeEndpoint = "https://aicode.googleapis.com"
-	oauthClientID         = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-	clientSecretB64       = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY="
-	agyClientVersion      = "1.6.1"
-	agyClientCL           = "1048171266"
+	defaultEndpoint        = "https://daily-cloudcode-pa.googleapis.com"
+	defaultAicodeEndpoint  = "https://aicode.googleapis.com"
+	oauthClientID          = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+	clientSecretB64        = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY="
+	unifiedOAuthClientID   = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
+	unifiedClientSecretB64 = "R09DU1BYLTlZUVdwRjdSV0RDMFFUZGotWXhLTXdSMFp0c1g="
+	agyClientVersion       = "1.6.1"
+	agyClientCL            = "1048171266"
 
 	// Retries can take ~110 s (see retryDelay); ops that wait on them get room for the whole budget.
-	cloudOpTimeout  = 150 * time.Second
-	periodicRefresh = 6 * time.Minute
+	cloudOpTimeout   = 150 * time.Second
+	periodicRefresh  = 6 * time.Minute
 	maxCloudAttempts = 7
 )
 
 var (
 	loadCodeAssistBody = []byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`)
 	aicodeProjectBody  = []byte(`{"project":"aicode-consumers"}`)
+	tokenEndpoint      = "https://oauth2.googleapis.com/token"
 	agyUserAgent       = buildUserAgent()
 )
 
@@ -131,6 +134,7 @@ type storedToken struct {
 		Expiry       string `json:"expiry"`
 	} `json:"token"`
 	AuthMethod string `json:"auth_method"`
+	Unified    bool   `json:"unified"`
 }
 
 type tokenManager struct {
@@ -140,6 +144,7 @@ type tokenManager struct {
 	access    string
 	refresh   string
 	expiry    time.Time
+	unified   bool
 }
 
 // readStoreLocked loads agy's persisted credential; fields change only on success.
@@ -167,6 +172,7 @@ func (tm *tokenManager) readStoreLocked() error {
 	tm.access = stored.Token.AccessToken
 	tm.refresh = stored.Token.RefreshToken
 	tm.expiry = expiry
+	tm.unified = stored.Unified
 	return nil
 }
 
@@ -178,16 +184,20 @@ func (tm *tokenManager) refreshLocked(ctx context.Context) error {
 	if tm.refresh == "" {
 		return errors.New("antigravity credential has no refresh token")
 	}
-	secretBytes, err := base64.StdEncoding.DecodeString(clientSecretB64)
+	clientID, secretB64 := oauthClientID, clientSecretB64
+	if tm.unified {
+		clientID, secretB64 = unifiedOAuthClientID, unifiedClientSecretB64
+	}
+	secretBytes, err := base64.StdEncoding.DecodeString(secretB64)
 	if err != nil {
 		return err
 	}
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
-	form.Set("client_id", oauthClientID)
+	form.Set("client_id", clientID)
 	form.Set("client_secret", string(secretBytes))
 	form.Set("refresh_token", tm.refresh)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
 		return err
 	}
