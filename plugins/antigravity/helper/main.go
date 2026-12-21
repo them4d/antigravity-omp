@@ -260,6 +260,7 @@ func (tm *tokenManager) Access(ctx context.Context) (string, error) {
 type projectCall struct {
 	done    chan struct{}
 	project string
+	plan    string
 	err     error
 }
 
@@ -413,9 +414,43 @@ func errorText(data []byte) string {
 	return text
 }
 
+type codeAssistTier struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
 type loadCodeAssistResponse struct {
-	Project  string          `json:"cloudaicompanionProject"`
-	PaidTier json.RawMessage `json:"paidTier"`
+	Project      string           `json:"cloudaicompanionProject"`
+	PaidTier     json.RawMessage  `json:"paidTier"`
+	CurrentTier  codeAssistTier   `json:"currentTier"`
+	AllowedTiers []codeAssistTier `json:"allowedTiers"`
+}
+
+func extractPlanName(resp loadCodeAssistResponse) string {
+	var paid codeAssistTier
+	if len(resp.PaidTier) > 0 {
+		_ = json.Unmarshal(resp.PaidTier, &paid)
+	}
+	if name := strings.TrimSpace(paid.Name); name != "" {
+		return name
+	}
+	if name := strings.TrimSpace(resp.CurrentTier.Name); name != "" {
+		return name
+	}
+	currentID := strings.TrimSpace(resp.CurrentTier.ID)
+	if currentID != "" {
+		for _, tier := range resp.AllowedTiers {
+			if strings.TrimSpace(tier.ID) == currentID {
+				if name := strings.TrimSpace(tier.Name); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	if id := strings.TrimSpace(paid.ID); id != "" {
+		return id
+	}
+	return currentID
 }
 
 func (s *service) loadCodeAssist(ctx context.Context, endpoint string, body []byte) (loadCodeAssistResponse, error) {
@@ -438,31 +473,38 @@ func (s *service) loadCodeAssist(ctx context.Context, endpoint string, body []by
 	return out, nil
 }
 
-func (s *service) discoverProject(ctx context.Context, endpoint string) (string, error) {
+func (s *service) discoverProject(ctx context.Context, endpoint string) (string, string, error) {
 	first, err := s.loadCodeAssist(ctx, endpoint, loadCodeAssistBody)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	project := first.Project
-	hasPaidTier := len(first.PaidTier) > 0 && string(first.PaidTier) != "null"
+	plan := extractPlanName(first)
+	rawPaid := bytes.TrimSpace(first.PaidTier)
+	hasPaidTier := len(rawPaid) > 0 && string(rawPaid) != "null"
 	if project != "" && !hasPaidTier {
 		secondBody, _ := json.Marshal(map[string]any{
 			"cloudaicompanionProject": project,
 			"metadata":                map[string]string{"ideType": "ANTIGRAVITY"},
 		})
-		if second, err := s.loadCodeAssist(ctx, endpoint, secondBody); err == nil && second.Project != "" {
-			project = second.Project
+		if second, err := s.loadCodeAssist(ctx, endpoint, secondBody); err == nil {
+			if second.Project != "" {
+				project = second.Project
+			}
+			if secondPlan := extractPlanName(second); secondPlan != "" {
+				plan = secondPlan
+			}
 		}
 	}
 	if project == "" {
-		return "", errors.New("loadCodeAssist did not return a cloudaicompanionProject")
+		return "", "", errors.New("loadCodeAssist did not return a cloudaicompanionProject")
 	}
-	return project, nil
+	return project, plan, nil
 }
 
-func (s *service) ensureProject(ctx context.Context, endpoint string) (string, error) {
+func (s *service) ensureProjectWithPlan(ctx context.Context, endpoint string) (string, string, error) {
 	if override := os.Getenv("AGY_DIRECT_PROJECT"); override != "" {
-		return override, nil
+		return override, "", nil
 	}
 	s.mu.Lock()
 	call := s.projects[endpoint]
@@ -470,7 +512,7 @@ func (s *service) ensureProject(ctx context.Context, endpoint string) (string, e
 		call = &projectCall{done: make(chan struct{})}
 		s.projects[endpoint] = call
 		s.mu.Unlock()
-		call.project, call.err = s.discoverProject(ctx, endpoint)
+		call.project, call.plan, call.err = s.discoverProject(ctx, endpoint)
 		if call.err != nil {
 			s.mu.Lock()
 			delete(s.projects, endpoint)
@@ -484,10 +526,15 @@ func (s *service) ensureProject(ctx context.Context, endpoint string) (string, e
 	}
 	select {
 	case <-call.done:
-		return call.project, call.err
+		return call.project, call.plan, call.err
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", "", ctx.Err()
 	}
+}
+
+func (s *service) ensureProject(ctx context.Context, endpoint string) (string, error) {
+	project, _, err := s.ensureProjectWithPlan(ctx, endpoint)
+	return project, err
 }
 
 // boot starts the side traffic agy's language server produces once a project is
@@ -698,7 +745,7 @@ func (s *service) handle(ctx context.Context, m inMsg) {
 		reqCtx, cancel := context.WithTimeout(ctx, cloudOpTimeout)
 		defer cancel()
 		endpoint := normalizeEndpoint(m.Endpoint)
-		project, err := s.ensureProject(reqCtx, endpoint)
+		project, plan, err := s.ensureProjectWithPlan(reqCtx, endpoint)
 		if err != nil {
 			emitError(m.ID, 0, err.Error())
 			return
@@ -708,7 +755,11 @@ func (s *service) handle(ctx context.Context, m inMsg) {
 			emitError(m.ID, 0, err.Error())
 			return
 		}
-		emit(map[string]any{"id": m.ID, "type": "result", "raw": raw})
+		res := map[string]any{"id": m.ID, "type": "result", "raw": raw}
+		if plan != "" {
+			res["plan"] = plan
+		}
+		emit(res)
 	case "trajectory":
 		if err := s.writeTrajectoryACL(ctx, m.TrajectoryID); err != nil {
 			emitError(m.ID, 0, err.Error())
@@ -749,6 +800,9 @@ func main() {
 			continue
 		}
 		go svc.handle(baseCtx, m)
+	}
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintf(os.Stderr, "helper stdin read error: %v\n", err)
 	}
 	cancelAll()
 	streamCancels.Range(func(_, value any) bool {

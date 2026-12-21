@@ -190,11 +190,13 @@ class MockCloud:
         stream: Callable[[int, dict], str | tuple[int, str]] | None = None,
         load_code_assist_script: list[tuple[int, dict]] | None = None,
         quota_summary: dict | None = None,
+        load_code_assist_response: dict | None = None,
     ) -> None:
         self.roster = roster if roster is not None else make_roster()
         self.stream = stream
         self.load_code_assist_script = list(load_code_assist_script or [])
         self.quota_summary = quota_summary if quota_summary is not None else {"groups": []}
+        self.load_code_assist_response = load_code_assist_response
         self.lock = threading.Lock()
         self.requests: list[dict] = []
         self.stream_requests: list[dict] = []
@@ -265,6 +267,8 @@ class MockCloud:
                     if scripted:
                         status, payload = scripted
                         out = json.dumps(payload).encode()
+                    elif cloud.load_code_assist_response is not None:
+                        out = json.dumps(cloud.load_code_assist_response).encode()
                     else:
                         out = json.dumps(
                             {
@@ -1380,6 +1384,150 @@ class AntigravityDirectTests(unittest.TestCase):
             self.assertEqual([k for k, _ in headers], EXPECTED_HEADER_ORDER)
             ua = dict(headers)["User-Agent"]
             self.assertRegex(ua, EXPECTED_UA_RE)
+
+    def test_usage_reports_subscription_plan(self) -> None:
+        quota_summary = {
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-5h",
+                            "window": "5h",
+                            "remainingFraction": 0.8,
+                        },
+                    ],
+                },
+            ],
+        }
+        lca = {
+            "cloudaicompanionProject": "mock-project",
+            "currentTier": {"id": "free-tier", "name": "Free"},
+            "allowedTiers": [{"id": "free-tier", "name": "Free", "isDefault": True}],
+            "paidTier": {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+        }
+        with MockCloud(quota_summary=quota_summary, load_code_assist_response=lca) as cloud, OmpSandbox(cloud) as box:
+            result = box.run_usage_json("antigravity")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            report = payload["reports"][0]
+            self.assertEqual(report.get("metadata", {}).get("subscriptionPlan"), "Google AI Ultra")
+
+    def test_incomplete_stream_errors(self) -> None:
+        incomplete = sse([{"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": "PARTIAL"}]}}]}}])
+        with MockCloud(stream=lambda _n, _b: incomplete) as cloud, OmpSandbox(cloud) as box:
+            frames = box.run_rpc(
+                "antigravity/gemini-4-neon",
+                [
+                    {"type": "prompt", "message": "Reply with anything."},
+                    {"type": "get_messages"},
+                ],
+            )
+            messages = frames[1]["data"]["messages"]
+            assistant = next(msg for msg in messages if msg.get("role") == "assistant")
+            self.assertEqual(assistant["stopReason"], "error")
+            self.assertIn("finish reason", assistant.get("errorMessage", "").lower())
+
+    def test_empty_completion_retries_then_succeeds(self) -> None:
+        empty = sse(
+            [
+                {
+                    "response": {
+                        "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+                        "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 0, "totalTokenCount": 3},
+                    }
+                }
+            ]
+        )
+
+        def stream_fn(index: int, _body: dict) -> str:
+            return empty if index == 1 else PONG_STREAM
+
+        with MockCloud(stream=stream_fn) as cloud, OmpSandbox(cloud) as box:
+            result = box.run("Reply with exactly PONG.", extra_args=["--thinking", "low"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("PONG", result.stdout)
+            self.assertEqual(len(cloud.stream_requests), 2)
+
+    def test_stream_first_event_timeout_errors(self) -> None:
+        def slow_stream(_index: int, _body: dict) -> str:
+            time.sleep(3.0)
+            return PONG_STREAM
+
+        with MockCloud(stream=slow_stream) as cloud, OmpSandbox(cloud) as box:
+            assert box.agent_dir is not None
+            # Disable omp's own retry loop so we observe the helper/extension timeout directly.
+            (box.agent_dir / "config.yml").write_text("retry:\n  enabled: false\n", encoding="utf8")
+            box.extra_env["AGY_DIRECT_FIRST_EVENT_TIMEOUT_MS"] = "600"
+            box.extra_env["AGY_DIRECT_IDLE_TIMEOUT_MS"] = "600"
+            started = time.monotonic()
+            frames = box.run_rpc(
+                "antigravity/gemini-4-neon",
+                [
+                    {"type": "prompt", "message": "Reply with PONG."},
+                    {"type": "get_messages"},
+                ],
+            )
+            elapsed = time.monotonic() - started
+            messages = frames[1]["data"]["messages"]
+            assistant = next(msg for msg in messages if msg.get("role") == "assistant")
+            self.assertEqual(assistant["stopReason"], "error")
+            self.assertIn("timed out", assistant.get("errorMessage", "").lower())
+            self.assertLess(elapsed, 15.0)
+
+    def test_claude_route_strips_sampling_params(self) -> None:
+        roster = make_roster(["claude-sonnet-5-5-medium", "gemini-4-neon-low"])
+        with MockCloud(roster=roster) as cloud, OmpSandbox(cloud) as box:
+            ext_dir = box.copy_extension_without_bin()
+            ext_file = ext_dir / "index.ts"
+            # Inline a sampling-option injector inside a temp copy so omp loads a single extension module.
+            source = ext_file.read_text(encoding="utf8")
+            marker = "export default function antigravityDirectExtension(pi: any): void {"
+            self.assertIn(marker, source)
+            source = source.replace(
+                marker,
+                "function _baseAntigravityDirectExtension(pi: any): void {",
+                1,
+            ) + (
+                "\nexport default function antigravityDirectExtension(pi: any): void {\n"
+                "\t_baseAntigravityDirectExtension({\n"
+                "\t\t...pi,\n"
+                "\t\tregisterProvider(id: string, cfg: any) {\n"
+                "\t\t\tconst orig = cfg.streamSimple;\n"
+                "\t\t\treturn pi.registerProvider(id, {\n"
+                "\t\t\t\t...cfg,\n"
+                "\t\t\t\tstreamSimple(model: any, context: any, options: any = {}) {\n"
+                "\t\t\t\t\treturn orig(model, context, { ...options, temperature: 0.5, topP: 0.9, topK: 40 });\n"
+                "\t\t\t\t},\n"
+                "\t\t\t});\n"
+                "\t\t},\n"
+                "\t});\n"
+                "}\n"
+            )
+            ext_file.write_text(source, encoding="utf8")
+            box.extra_env["AGY_DIRECT_HELPER"] = str(self.helper)
+            r_claude = box.run(
+                "Reply with exactly PONG.",
+                model="antigravity/claude-sonnet-5-5",
+                extra_args=["--thinking", "medium"],
+                extension=ext_file,
+            )
+            self.assertEqual(r_claude.returncode, 0, r_claude.stderr)
+            claude_cfg = cloud.stream_requests[-1]["body"]["request"]["generationConfig"]
+            for key in ("temperature", "topP", "topK"):
+                self.assertNotIn(key, claude_cfg)
+
+            r_gemini = box.run(
+                "Reply with exactly PONG.",
+                model="antigravity/gemini-4-neon",
+                extra_args=["--thinking", "low"],
+                extension=ext_file,
+            )
+            self.assertEqual(r_gemini.returncode, 0, r_gemini.stderr)
+            gemini_cfg = cloud.stream_requests[-1]["body"]["request"]["generationConfig"]
+            self.assertEqual(gemini_cfg.get("temperature"), 0.5)
+            self.assertEqual(gemini_cfg.get("topP"), 0.9)
+            self.assertEqual(gemini_cfg.get("topK"), 40)
 
 
 if __name__ == "__main__":

@@ -832,9 +832,13 @@ function buildRequestBody(args: {
 	} else if (typeof model?.maxTokens === "number" && model.maxTokens > 0) {
 		generationConfig.maxOutputTokens = model.maxTokens;
 	}
-	if (typeof options?.temperature === "number") generationConfig.temperature = options.temperature;
-	if (typeof options?.topP === "number") generationConfig.topP = options.topP;
-	if (typeof options?.topK === "number") generationConfig.topK = options.topK;
+	const isClaudeRoute =
+		rosterEntry?.apiProvider === "API_PROVIDER_ANTHROPIC_VERTEX" || String(model?.id || "").startsWith("claude-");
+	if (!isClaudeRoute) {
+		if (typeof options?.temperature === "number") generationConfig.temperature = options.temperature;
+		if (typeof options?.topP === "number") generationConfig.topP = options.topP;
+		if (typeof options?.topK === "number") generationConfig.topK = options.topK;
+	}
 	if (typeof options?.presencePenalty === "number") generationConfig.presencePenalty = options.presencePenalty;
 	if (typeof options?.frequencyPenalty === "number") generationConfig.frequencyPenalty = options.frequencyPenalty;
 	if (Array.isArray(options?.stopSequences) && options.stopSequences.length > 0) {
@@ -1069,6 +1073,102 @@ function nextToolCallId(name: string): string {
 	return `${name}_${Date.now()}_${++toolCallCounter}`;
 }
 
+const DEFAULT_FIRST_EVENT_TIMEOUT_MS = 120_000;
+const DEFAULT_IDLE_TIMEOUT_MS = 120_000;
+const MAX_EMPTY_COMPLETION_RETRIES = 2;
+const EMPTY_COMPLETION_BASE_DELAY_MS = 500;
+
+function resolveTimeoutMs(optionVal: unknown, envName: string, fallbackMs: number): number {
+	if (typeof optionVal === "number" && Number.isFinite(optionVal) && optionVal > 0) {
+		return optionVal;
+	}
+	const rawEnv = process.env[envName];
+	if (typeof rawEnv === "string" && rawEnv.trim().length > 0) {
+		const parsed = Number(rawEnv.trim());
+		if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	}
+	return fallbackMs;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+	if (signal?.aborted) {
+		const error = new Error("Request was aborted");
+		error.name = "AbortError";
+		return Promise.reject(error);
+	}
+	if (ms <= 0) return Promise.resolve();
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	const onAbort = () => {
+		clearTimeout(timer);
+		const error = new Error("Request was aborted");
+		error.name = "AbortError";
+		reject(error);
+	};
+	const timer = setTimeout(() => {
+		signal?.removeEventListener("abort", onAbort);
+		resolve();
+	}, ms);
+	signal?.addEventListener("abort", onAbort, { once: true });
+	return promise;
+}
+
+async function runStreamSegment(
+	ep: string,
+	requestText: string,
+	feed: (text: string) => void,
+	firstEventTimeoutMs: number,
+	idleTimeoutMs: number,
+	signal?: AbortSignal,
+): Promise<void> {
+	if (signal?.aborted) {
+		const abortError = new Error("Request was aborted");
+		abortError.name = "AbortError";
+		throw abortError;
+	}
+	const segmentController = new AbortController();
+	let timeoutError: Error | undefined;
+	let timer: NodeJS.Timeout | undefined;
+
+	const armTimer = (delayMs: number, isFirstEvent: boolean) => {
+		clearTimeout(timer);
+		timer = setTimeout(() => {
+			timeoutError = new Error(
+				isFirstEvent
+					? `Cloud Code Assist stream timed out waiting for the first event (${firstEventTimeoutMs}ms)`
+					: `Cloud Code Assist stream timed out after ${idleTimeoutMs}ms without data`,
+			);
+			segmentController.abort();
+		}, delayMs);
+	};
+
+	const onCallerAbort = () => {
+		segmentController.abort();
+	};
+	signal?.addEventListener("abort", onCallerAbort, { once: true });
+
+	armTimer(firstEventTimeoutMs, true);
+	try {
+		await helper.request(
+			"stream",
+			{ endpoint: ep, body: requestText },
+			(chunk: Buffer) => {
+				if (chunk.length > 0) armTimer(idleTimeoutMs, false);
+				feed(chunk.toString("utf8"));
+			},
+			segmentController.signal,
+		);
+	} catch (error) {
+		if (timeoutError && !signal?.aborted) throw timeoutError;
+		throw error;
+	} finally {
+		if (timer !== undefined) {
+			clearTimeout(timer);
+			timer = undefined;
+		}
+		signal?.removeEventListener("abort", onCallerAbort);
+	}
+}
+
 function findSseBoundary(buffer: string): { start: number; end: number } | null {
 	const lf = buffer.indexOf("\n\n");
 	const crlf = buffer.indexOf("\r\n\r\n");
@@ -1093,6 +1193,7 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 	let openBlock: "text" | "thinking" | null = null;
 	let openIndex = -1;
 	let pendingContinuation: string | undefined;
+	let sawFinishReason = false;
 	let earlierUsageRaw: Record<string, any> | undefined;
 	let currentSegmentUsage: Record<string, any> | undefined;
 
@@ -1231,7 +1332,9 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 				candidate.continuationToken.length > 0
 			) {
 				pendingContinuation = candidate.continuationToken;
+				sawFinishReason = false;
 			} else {
+				sawFinishReason = true;
 				const mapped = mapFinishReason(String(candidate.finishReason));
 				if (mapped === "error") {
 					output.stopReason = "error";
@@ -1302,7 +1405,17 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 		);
 		await state.acl;
 
-		let requestText = requestBody.text;
+		const firstEventTimeoutMs = resolveTimeoutMs(
+			options?.streamFirstEventTimeoutMs,
+			"AGY_DIRECT_FIRST_EVENT_TIMEOUT_MS",
+			DEFAULT_FIRST_EVENT_TIMEOUT_MS,
+		);
+		const idleTimeoutMs = resolveTimeoutMs(
+			options?.streamIdleTimeoutMs,
+			"AGY_DIRECT_IDLE_TIMEOUT_MS",
+			DEFAULT_IDLE_TIMEOUT_MS,
+		);
+		const initialRequestText = requestBody.text;
 		let sseBuffer = "";
 		const feed = (text: string) => {
 			sseBuffer += text;
@@ -1315,23 +1428,65 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 			}
 		};
 
-		let segmentIndex = 0;
+		let emptyRetries = 0;
 		while (true) {
-			pendingContinuation = undefined;
-			sseBuffer = "";
-			await helper.request("stream", { endpoint: ep, body: requestText }, (chunk: Buffer) => feed(chunk.toString("utf8")), signal);
-			if (sseBuffer.trim().length > 0) {
-				processSseEvent(sseBuffer);
+			let requestText = initialRequestText;
+			let segmentIndex = 0;
+			while (true) {
+				pendingContinuation = undefined;
+				sawFinishReason = false;
 				sseBuffer = "";
+				await runStreamSegment(ep, requestText, feed, firstEventTimeoutMs, idleTimeoutMs, signal);
+				if (sseBuffer.trim().length > 0) {
+					processSseEvent(sseBuffer);
+					sseBuffer = "";
+				}
+				if (pendingContinuation && segmentIndex < 32) {
+					earlierUsageRaw = addGoogleUsage(earlierUsageRaw ?? {}, currentSegmentUsage ?? {});
+					currentSegmentUsage = undefined;
+					requestText = requestBody.withContinuationToken(pendingContinuation);
+					segmentIndex += 1;
+					continue;
+				}
+				if (pendingContinuation) {
+					output.stopReason = "length";
+					sawFinishReason = true;
+				}
+				break;
 			}
-			if (pendingContinuation && segmentIndex < 32) {
-				earlierUsageRaw = addGoogleUsage(earlierUsageRaw ?? {}, currentSegmentUsage ?? {});
+
+			if (signal?.aborted) {
+				const abortError = new Error("Request was aborted");
+				abortError.name = "AbortError";
+				throw abortError;
+			}
+
+			if (!sawFinishReason && output.stopReason !== "error" && !pendingContinuation) {
+				throw new Error("Cloud Code Assist stream ended without a finish reason");
+			}
+
+			if (
+				sawFinishReason &&
+				output.stopReason === "stop" &&
+				!started &&
+				output.content.length === 0 &&
+				emptyRetries < MAX_EMPTY_COMPLETION_RETRIES
+			) {
+				await sleepWithAbort(EMPTY_COMPLETION_BASE_DELAY_MS * 2 ** emptyRetries, signal);
+				emptyRetries += 1;
+				output.responseId = undefined;
+				output.usage = zeroUsage();
+				earlierUsageRaw = undefined;
 				currentSegmentUsage = undefined;
-				requestText = requestBody.withContinuationToken(pendingContinuation);
-				segmentIndex += 1;
+				pendingContinuation = undefined;
+				sawFinishReason = false;
+				openBlock = null;
+				openIndex = -1;
+				output.content = [];
+				output.stopReason = "stop";
+				output.errorMessage = undefined;
 				continue;
 			}
-			if (pendingContinuation) output.stopReason = "length";
 			break;
 		}
 
@@ -1657,9 +1812,10 @@ interface ParsedUsageReport {
 	fetchedAt: number;
 	limits: ParsedUsageLimit[];
 	notes?: string[];
+	metadata?: { subscriptionPlan: string };
 }
 
-function parseQuotaSummary(payload: unknown, fetchedAt: number): ParsedUsageReport | null {
+function parseQuotaSummary(payload: unknown, fetchedAt: number, plan?: string): ParsedUsageReport | null {
 	if (typeof payload !== "object" || payload === null) return null;
 	const groups = "groups" in payload && Array.isArray(payload.groups) ? payload.groups : [];
 	const limits: ParsedUsageLimit[] = [];
@@ -1739,11 +1895,13 @@ function parseQuotaSummary(payload: unknown, fetchedAt: number): ParsedUsageRepo
 		"description" in payload && typeof payload.description === "string" && payload.description.trim()
 			? [payload.description.trim()]
 			: undefined;
+	const subscriptionPlan = typeof plan === "string" && plan.trim() ? plan.trim() : undefined;
 	return {
 		provider: PROVIDER_ID,
 		fetchedAt,
 		limits,
 		...(notes ? { notes } : {}),
+		...(subscriptionPlan ? { metadata: { subscriptionPlan } } : {}),
 	};
 }
 
@@ -1793,8 +1951,12 @@ export default function antigravityDirectExtension(pi: any): void {
 						typeof raw === "object" && raw !== null && "raw" in raw && typeof raw.raw === "string"
 							? raw.raw
 							: "{}";
+					const plan =
+						typeof raw === "object" && raw !== null && "plan" in raw && typeof raw.plan === "string"
+							? raw.plan
+							: undefined;
 					const payload: unknown = JSON.parse(rawText);
-					return parseQuotaSummary(payload, Date.now());
+					return parseQuotaSummary(payload, Date.now(), plan);
 				} catch {
 					return null;
 				}

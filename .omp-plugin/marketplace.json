@@ -8,7 +8,7 @@
 		{
 			"name": "antigravity",
 			"description": "Run omp on your Antigravity (agy) account.",
-			"version": "0.1.5",
+			"version": "0.1.6",
 			"source": "./plugins/antigravity",
 			"homepage": "https://github.com/them4d/antigravity-omp",
 			"category": "development"
