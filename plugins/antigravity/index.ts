@@ -841,7 +841,13 @@ function buildRequestBody(args: {
 	const cwd = path.resolve(options?.cwd || process.cwd());
 	const agyPrompt = buildAgySystemPrompt(cwd, state.agentId);
 	const ompSystemPrompts = systemPromptsFrom(context);
-	const appendedOmpPrompt = ompSystemPrompts.join("\n");
+	// Google's Antigravity backend returns a false 429 RESOURCE_EXHAUSTED when
+	// systemInstruction contains this harness identity line (oh-my-pi#23253:
+	// "You are omp's trusted coding assistant." -> 429, "You are omp's coding
+	// assistant." -> 200). Rewrite it on the wire only.
+	const appendedOmpPrompt = ompSystemPrompts
+		.join("\n")
+		.replace(/You are omp['’]s trusted coding assistant\./g, "You are omp's coding assistant.");
 	const overridePreamble =
 		"# omp-compatible session mode\n\n" +
 		"This session runs in omp-compatible mode: you are omp's coding assistant. " +

@@ -1,6 +1,6 @@
 {
 	"name": "antigravity-omp",
-	"version": "0.1.2",
+	"version": "0.1.3",
 	"description": "Run omp on your Antigravity (agy) account.",
 	"private": true,
 	"repository": "https://github.com/them4d/antigravity-omp",

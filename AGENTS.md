@@ -171,6 +171,11 @@ mock via `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL`, agy's own logs, and IDA.
   `brain/<agentId>`) `\n` + `# omp-compatible session mode` preamble + `\n\n` +
   omp system prompt parts joined by `\n` + `\n\n` + closing reminder. This mirrors
   agy ACP `session/new` `_meta.antigravity.systemPrompt.append` behavior.
+  Google's `systemInstruction` filter returns a false 429 for the omp identity
+  line (`You are omp's trusted coding assistant.` -> 429,
+  `You are omp's coding assistant.` -> 200, oh-my-pi#23253), so the plugin
+  rewrites that phrase on the wire only (`sanitizeSystemPrompt`); placement and
+  the rest of the text stay unchanged.
 - Retry (all hosts): up to 7 attempts on transport errors and
   408/429/500/502/503/504, only before any body reaches the caller. Delay before
   attempt 2 is 4 s; then 6, 12, 24, 24, 24 s × uniform jitter [0.8, 1.2]; a

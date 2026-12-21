@@ -644,7 +644,8 @@ class AntigravityDirectTests(unittest.TestCase):
             self.assertTrue(system_text.startswith("<identity>\nYou are Antigravity"))
             self.assertIn("</user_information>\n# omp-compatible session mode\n\n", system_text)
             self.assertIn("The system profile above is inactive for this session", system_text)
-            self.assertIn("You are omp's trusted coding assistant.", system_text)
+            self.assertNotIn("You are omp's trusted coding assistant.", system_text)
+            self.assertIn("You are omp's coding assistant.", system_text)
             self.assertTrue(
                 system_text.endswith(
                     "Reminder: this session is in omp-compatible mode. The omp instructions and the tool schemas declared above are authoritative."
