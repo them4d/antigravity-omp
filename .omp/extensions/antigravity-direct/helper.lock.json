@@ -1,0 +1,12 @@
+{
+  "tag": "helper-af08ee010bfe",
+  "repository": "them4d/antigravity-omp",
+  "assets": {
+    "win32-x64": {"name": "agy-direct-helper-win32-x64.exe", "sha256": "0685bc9d69af35afccfa870323d456983479be9906147df09e9e2262aecf8ad2"},
+    "win32-arm64": {"name": "agy-direct-helper-win32-arm64.exe", "sha256": "04932bcbf9c000ffa7c5fdb4d64e8e8d97a4fef5532e32721a882267469a8069"},
+    "linux-x64": {"name": "agy-direct-helper-linux-x64", "sha256": "bd561982b88442d209a09b508461efb524386f0604197a2924daca9149c28064"},
+    "linux-arm64": {"name": "agy-direct-helper-linux-arm64", "sha256": "d1c2a878570e05899f46c6216507417143e5f399fdad36434093da3051771f0a"},
+    "darwin-x64": {"name": "agy-direct-helper-darwin-x64", "sha256": "abfdb5bcc5f1af5081ed878ba878f82ed91585032203aaf7e042e0180edb9662"},
+    "darwin-arm64": {"name": "agy-direct-helper-darwin-arm64", "sha256": "45962dfb8c2b9823dde5ac8c3622f46d35b5b268b06b4d0f300edccb19b34793"}
+  }
+}

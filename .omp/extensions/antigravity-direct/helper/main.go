@@ -1,0 +1,722 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"os"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultEndpoint       = "https://daily-cloudcode-pa.googleapis.com"
+	defaultAicodeEndpoint = "https://aicode.googleapis.com"
+	oauthClientID         = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+	clientSecretB64       = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY="
+	agyClientVersion      = "1.6.1"
+	agyClientCL           = "1048171266"
+
+	// Retries can take ~110 s (see retryDelay); ops that wait on them get room for the whole budget.
+	cloudOpTimeout  = 150 * time.Second
+	periodicRefresh = 6 * time.Minute
+	maxCloudAttempts = 7
+)
+
+var (
+	loadCodeAssistBody = []byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`)
+	aicodeProjectBody  = []byte(`{"project":"aicode-consumers"}`)
+	agyUserAgent       = buildUserAgent()
+)
+
+type inMsg struct {
+	ID           int64  `json:"id"`
+	Op           string `json:"op"`
+	Body         string `json:"body,omitempty"`
+	Endpoint     string `json:"endpoint,omitempty"`
+	Target       int64  `json:"target,omitempty"`
+	TrajectoryID string `json:"trajectoryId,omitempty"`
+}
+
+var outMu sync.Mutex
+
+func emit(v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+	outMu.Lock()
+	_, _ = os.Stdout.Write(data)
+	outMu.Unlock()
+}
+
+func emitError(id int64, status int, message string) {
+	m := map[string]any{"id": id, "type": "error", "message": message}
+	if status != 0 {
+		m["status"] = status
+	}
+	emit(m)
+}
+
+func endpointFrom(explicit, envName, fallback string) string {
+	endpoint := explicit
+	if endpoint == "" {
+		endpoint = os.Getenv(envName)
+	}
+	if endpoint == "" {
+		endpoint = fallback
+	}
+	return strings.TrimRight(endpoint, "/")
+}
+
+func normalizeEndpoint(endpoint string) string {
+	return endpointFrom(endpoint, "AGY_DIRECT_ENDPOINT", defaultEndpoint)
+}
+
+// buildUserAgent returns agy 1.6.1's CLI User-Agent. agy sends this exact form on
+// every host; the telemetry tokens only appear when the server force-disables data
+// collection, and host_path only in ACP mode.
+func buildUserAgent() string {
+	osType := runtime.GOOS
+	switch osType {
+	case "windows", "linux", "darwin":
+	default:
+		osType = "linux"
+	}
+	arch := runtime.GOARCH
+	switch arch {
+	case "amd64", "arm64":
+	default:
+		arch = "amd64"
+	}
+	return fmt.Sprintf(
+		"antigravity/cli/%s (aidev_client; os_type=%s; arch=%s; cl=%s; auth_method=consumer)",
+		agyClientVersion, osType, arch, agyClientCL,
+	)
+}
+
+func newCloudClient() *http.Client {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			NextProtos: []string{"http/1.1"},
+		},
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 300 * time.Second,
+	}
+	return &http.Client{Transport: transport}
+}
+
+type storedToken struct {
+	Token struct {
+		AccessToken  string `json:"access_token"`
+		TokenType    string `json:"token_type"`
+		RefreshToken string `json:"refresh_token"`
+		Expiry       string `json:"expiry"`
+	} `json:"token"`
+	AuthMethod string `json:"auth_method"`
+}
+
+type tokenManager struct {
+	mu        sync.Mutex
+	loaded    bool
+	fromStore bool
+	access    string
+	refresh   string
+	expiry    time.Time
+}
+
+// readStoreLocked loads agy's persisted credential; fields change only on success.
+func (tm *tokenManager) readStoreLocked() error {
+	raw, err := readCredentialJSON()
+	if err != nil {
+		return fmt.Errorf("antigravity credential unavailable: %w", err)
+	}
+	var stored storedToken
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return fmt.Errorf("antigravity credential is not valid JSON: %w", err)
+	}
+	if stored.AuthMethod != "" && stored.AuthMethod != "consumer" {
+		return fmt.Errorf("antigravity credential is not a consumer login (auth_method=%q)", stored.AuthMethod)
+	}
+	if stored.Token.AccessToken == "" {
+		return errors.New("antigravity credential has no access token")
+	}
+	var expiry time.Time
+	if stored.Token.Expiry != "" {
+		if parsed, err := time.Parse(time.RFC3339, stored.Token.Expiry); err == nil {
+			expiry = parsed
+		}
+	}
+	tm.access = stored.Token.AccessToken
+	tm.refresh = stored.Token.RefreshToken
+	tm.expiry = expiry
+	return nil
+}
+
+func (tm *tokenManager) validFor(margin time.Duration) bool {
+	return tm.access != "" && (tm.expiry.IsZero() || time.Now().Add(margin).Before(tm.expiry))
+}
+
+func (tm *tokenManager) refreshLocked(ctx context.Context) error {
+	if tm.refresh == "" {
+		return errors.New("antigravity credential has no refresh token")
+	}
+	secretBytes, err := base64.StdEncoding.DecodeString(clientSecretB64)
+	if err != nil {
+		return err
+	}
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("client_id", oauthClientID)
+	form.Set("client_secret", string(secretBytes))
+	form.Set("refresh_token", tm.refresh)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("token refresh request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("token refresh failed: HTTP %d", resp.StatusCode)
+	}
+	var refreshed struct {
+		AccessToken  string `json:"access_token"`
+		ExpiresIn    int64  `json:"expires_in"`
+		RefreshToken string `json:"refresh_token"`
+	}
+	if err := json.Unmarshal(body, &refreshed); err != nil || refreshed.AccessToken == "" {
+		return errors.New("token refresh returned no access token")
+	}
+	tm.access = refreshed.AccessToken
+	if refreshed.RefreshToken != "" {
+		tm.refresh = refreshed.RefreshToken
+	}
+	if refreshed.ExpiresIn > 0 {
+		tm.expiry = time.Now().Add(time.Duration(refreshed.ExpiresIn) * time.Second)
+	} else {
+		tm.expiry = time.Now().Add(time.Hour)
+	}
+	return nil
+}
+
+// Access returns a usable access token. Near expiry it first re-reads the
+// credential store, because agy refreshes and persists the token itself, and only
+// then refreshes via OAuth. Refreshed tokens stay in memory.
+func (tm *tokenManager) Access(ctx context.Context) (string, error) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if !tm.loaded {
+		if override := os.Getenv("AGY_DIRECT_TOKEN"); override != "" {
+			tm.access = override
+		} else {
+			if err := tm.readStoreLocked(); err != nil {
+				return "", err
+			}
+			tm.fromStore = true
+		}
+		tm.loaded = true
+	}
+	const margin = 60 * time.Second
+	if tm.validFor(margin) {
+		return tm.access, nil
+	}
+	if tm.fromStore {
+		if err := tm.readStoreLocked(); err == nil && tm.validFor(margin) {
+			return tm.access, nil
+		}
+	}
+	if err := tm.refreshLocked(ctx); err != nil {
+		if tm.validFor(0) {
+			return tm.access, nil
+		}
+		return "", err
+	}
+	return tm.access, nil
+}
+
+// projectCall coalesces concurrent project discovery for one endpoint.
+type projectCall struct {
+	done    chan struct{}
+	project string
+	err     error
+}
+
+type service struct {
+	tokens     *tokenManager
+	cloud      *http.Client
+	aicode     string
+	mu         sync.Mutex
+	projects   map[string]*projectCall
+	aicodeOnce sync.Once
+	aicodeDone chan struct{}
+}
+
+func transientCloudStatus(status int) bool {
+	switch status {
+	case http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusInternalServerError,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// retryDelay is the wait before attempt retry+1, matching agy's observed schedule:
+// 4 s, then 6/12/24/24/24 s with ±20% jitter.
+func retryDelay(retry int) time.Duration {
+	if retry == 1 {
+		return 4 * time.Second
+	}
+	base := [...]time.Duration{6 * time.Second, 12 * time.Second, 24 * time.Second, 24 * time.Second, 24 * time.Second}[retry-2]
+	return time.Duration(float64(base) * (0.8 + 0.4*rand.Float64()))
+}
+
+type googleErrorBody struct {
+	Error struct {
+		Details []struct {
+			Type       string `json:"@type"`
+			RetryDelay string `json:"retryDelay"`
+		} `json:"details"`
+	} `json:"error"`
+}
+
+// serverRetryDelay reads google.rpc.RetryInfo.retryDelay from an error body
+// (a JSON object, or the one-element array streaming endpoints return).
+func serverRetryDelay(body []byte) time.Duration {
+	var payload googleErrorBody
+	if json.Unmarshal(body, &payload) != nil {
+		var list []googleErrorBody
+		if json.Unmarshal(body, &list) != nil || len(list) == 0 {
+			return 0
+		}
+		payload = list[0]
+	}
+	for _, detail := range payload.Error.Details {
+		if !strings.HasSuffix(detail.Type, "google.rpc.RetryInfo") {
+			continue
+		}
+		if delay, err := time.ParseDuration(detail.RetryDelay); err == nil {
+			return delay
+		}
+	}
+	return 0
+}
+
+// sendOnce issues one request with agy's header set. Go writes Host, User-Agent,
+// Content-Length, then the remaining headers sorted, then Accept-Encoding; a nil
+// body (GET) carries neither Content-Length nor Content-Type.
+func (s *service) sendOnce(ctx context.Context, method, target string, body []byte) (*http.Response, error) {
+	token, err := s.tokens.Access(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, target, reader)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("User-Agent", agyUserAgent)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-Aicode-Account-Track", "consumer")
+	return s.cloud.Do(req)
+}
+
+// send retries transport failures and transient statuses before any response
+// body reaches the caller, on agy's backoff schedule.
+func (s *service) send(ctx context.Context, method, target string, body []byte) (*http.Response, error) {
+	var lastErr error
+	var serverDelay time.Duration
+	for attempt := 1; attempt <= maxCloudAttempts; attempt++ {
+		if attempt > 1 {
+			delay := max(retryDelay(attempt-1), serverDelay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		resp, err := s.sendOnce(ctx, method, target, body)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			lastErr = err
+			serverDelay = 0
+			continue
+		}
+		if !transientCloudStatus(resp.StatusCode) {
+			return resp, nil
+		}
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		serverDelay = serverRetryDelay(errBody)
+		lastErr = fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+	}
+	return nil, fmt.Errorf("request failed after %d attempts: %w", maxCloudAttempts, lastErr)
+}
+
+// fire sends a side request whose response agy does not need; failures are ignored.
+func (s *service) fire(method, target string, body []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), cloudOpTimeout)
+	defer cancel()
+	resp, err := s.send(ctx, method, target, body)
+	if err != nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	_ = resp.Body.Close()
+}
+
+func readErrorText(resp *http.Response) string {
+	if resp == nil || resp.Body == nil {
+		return ""
+	}
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	text := strings.TrimSpace(string(data))
+	if len(text) > 4000 {
+		text = text[:4000]
+	}
+	return text
+}
+
+type loadCodeAssistResponse struct {
+	Project  string          `json:"cloudaicompanionProject"`
+	PaidTier json.RawMessage `json:"paidTier"`
+}
+
+func (s *service) loadCodeAssist(ctx context.Context, endpoint string, body []byte) (loadCodeAssistResponse, error) {
+	var out loadCodeAssistResponse
+	resp, err := s.send(ctx, http.MethodPost, endpoint+"/v1internal:loadCodeAssist", body)
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return out, fmt.Errorf("loadCodeAssist failed: HTTP %d: %s", resp.StatusCode, readErrorText(resp))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return out, fmt.Errorf("loadCodeAssist response parse failed: %w", err)
+	}
+	return out, nil
+}
+
+func (s *service) discoverProject(ctx context.Context, endpoint string) (string, error) {
+	first, err := s.loadCodeAssist(ctx, endpoint, loadCodeAssistBody)
+	if err != nil {
+		return "", err
+	}
+	project := first.Project
+	hasPaidTier := len(first.PaidTier) > 0 && string(first.PaidTier) != "null"
+	if project != "" && !hasPaidTier {
+		secondBody, _ := json.Marshal(map[string]any{
+			"cloudaicompanionProject": project,
+			"metadata":                map[string]string{"ideType": "ANTIGRAVITY"},
+		})
+		if second, err := s.loadCodeAssist(ctx, endpoint, secondBody); err == nil && second.Project != "" {
+			project = second.Project
+		}
+	}
+	if project == "" {
+		return "", errors.New("loadCodeAssist did not return a cloudaicompanionProject")
+	}
+	return project, nil
+}
+
+func (s *service) ensureProject(ctx context.Context, endpoint string) (string, error) {
+	if override := os.Getenv("AGY_DIRECT_PROJECT"); override != "" {
+		return override, nil
+	}
+	s.mu.Lock()
+	call := s.projects[endpoint]
+	if call == nil {
+		call = &projectCall{done: make(chan struct{})}
+		s.projects[endpoint] = call
+		s.mu.Unlock()
+		call.project, call.err = s.discoverProject(ctx, endpoint)
+		if call.err != nil {
+			s.mu.Lock()
+			delete(s.projects, endpoint)
+			s.mu.Unlock()
+		} else {
+			s.boot(endpoint, call.project)
+		}
+		close(call.done)
+	} else {
+		s.mu.Unlock()
+	}
+	select {
+	case <-call.done:
+		return call.project, call.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+// boot starts the side traffic agy's language server produces once a project is
+// known: the warmup sequence, the AICode boot calls, and the 6-minute refresh.
+func (s *service) boot(endpoint, project string) {
+	projectBody, _ := json.Marshal(map[string]string{"project": project})
+	go s.warmup(endpoint, projectBody)
+	s.startAicodeBoot()
+	go s.periodic(endpoint, projectBody)
+}
+
+// warmup reproduces agy's boot after the first loadCodeAssist (fetchAvailableModels
+// comes from the extension's roster op). Each phase runs concurrently, phases in order.
+func (s *service) warmup(endpoint string, projectBody []byte) {
+	phases := [][]string{
+		{"fetchAdminControls", "retrieveUserQuotaSummary", "fetchUserInfo"},
+		{"loadCodeAssist"},
+		{"listExperiments", "fetchUserInfo"},
+		{"loadCodeAssist"},
+		{"listExperiments"},
+	}
+	for _, phase := range phases {
+		var wg sync.WaitGroup
+		for _, method := range phase {
+			body := projectBody
+			if method == "loadCodeAssist" {
+				body = loadCodeAssistBody
+			}
+			wg.Go(func() { s.fire(http.MethodPost, endpoint+"/v1internal:"+method, body) })
+		}
+		wg.Wait()
+	}
+}
+
+func (s *service) periodic(endpoint string, projectBody []byte) {
+	ticker := time.NewTicker(periodicRefresh)
+	defer ticker.Stop()
+	for range ticker.C {
+		s.fire(http.MethodPost, endpoint+"/v1internal:fetchAvailableModels", projectBody)
+		s.fire(http.MethodPost, endpoint+"/v1internal:loadCodeAssist", loadCodeAssistBody)
+	}
+}
+
+// startAicodeBoot sends agy's once-per-process AICode calls in the background.
+func (s *service) startAicodeBoot() {
+	s.aicodeOnce.Do(func() {
+		go func() {
+			defer close(s.aicodeDone)
+			calls := []struct {
+				method, path string
+				body         []byte
+			}{
+				{http.MethodPost, "/v1internal:fetchUserInfo", aicodeProjectBody},
+				{http.MethodGet, "/v1alpha:fetchConfig", nil},
+				{http.MethodGet, "/v1alpha:fetchLicenses", nil},
+				{http.MethodGet, "/v1alpha:fetchConfig", nil},
+				{http.MethodPost, "/v1internal:fetchUserInfo", aicodeProjectBody},
+				{http.MethodGet, "/v1alpha:fetchConfig", nil},
+			}
+			for _, call := range calls {
+				s.fire(call.method, s.aicode+call.path, call.body)
+			}
+		}()
+	})
+}
+
+// writeTrajectoryACL registers a new trajectory on the AICode host after its boot
+// calls, as agy does right before a trajectory's first streamGenerateContent.
+func (s *service) writeTrajectoryACL(ctx context.Context, trajectoryID string) error {
+	s.startAicodeBoot()
+	bootWait, cancelBootWait := context.WithTimeout(ctx, 10*time.Second)
+	select {
+	case <-s.aicodeDone:
+	case <-bootWait.Done():
+	}
+	cancelBootWait()
+	body, _ := json.Marshal(map[string]string{"trajectoryId": trajectoryID})
+	aclCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	resp, err := s.send(aclCtx, http.MethodPost, s.aicode+"/v1internal:writeTrajectoryAcls", body)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("writeTrajectoryAcls failed: HTTP %d: %s", resp.StatusCode, readErrorText(resp))
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	return nil
+}
+
+func (s *service) roster(ctx context.Context, endpoint, project string) (string, error) {
+	body, _ := json.Marshal(map[string]string{"project": project})
+	resp, err := s.send(ctx, http.MethodPost, endpoint+"/v1internal:fetchAvailableModels", body)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("fetchAvailableModels failed: HTTP %d: %s", resp.StatusCode, readErrorText(resp))
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+var streamCancels sync.Map
+
+func (s *service) handleStream(ctx context.Context, m inMsg) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	streamCancels.Store(m.ID, cancel)
+	defer func() {
+		streamCancels.Delete(m.ID)
+		cancel()
+	}()
+
+	endpoint := normalizeEndpoint(m.Endpoint)
+	resp, err := s.send(streamCtx, http.MethodPost, endpoint+"/v1internal:streamGenerateContent?alt=sse", []byte(m.Body))
+	if err != nil {
+		if streamCtx.Err() != nil {
+			emitError(m.ID, 0, "aborted")
+		} else {
+			emitError(m.ID, 0, err.Error())
+		}
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		emitError(m.ID, resp.StatusCode, readErrorText(resp))
+		return
+	}
+	emit(map[string]any{"id": m.ID, "type": "head", "status": resp.StatusCode})
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			emit(map[string]any{
+				"id":   m.ID,
+				"type": "chunk",
+				"b64":  base64.StdEncoding.EncodeToString(buf[:n]),
+			})
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				emit(map[string]any{"id": m.ID, "type": "end"})
+				return
+			}
+			if streamCtx.Err() != nil {
+				emitError(m.ID, 0, "aborted")
+				return
+			}
+			emitError(m.ID, 0, fmt.Sprintf("stream read failed: %v", readErr))
+			return
+		}
+	}
+}
+
+func (s *service) handle(ctx context.Context, m inMsg) {
+	switch m.Op {
+	case "ping":
+		emit(map[string]any{"id": m.ID, "type": "result", "ok": true})
+	case "project":
+		reqCtx, cancel := context.WithTimeout(ctx, cloudOpTimeout)
+		defer cancel()
+		project, err := s.ensureProject(reqCtx, normalizeEndpoint(m.Endpoint))
+		if err != nil {
+			emitError(m.ID, 0, err.Error())
+			return
+		}
+		emit(map[string]any{"id": m.ID, "type": "result", "project": project})
+	case "roster":
+		reqCtx, cancel := context.WithTimeout(ctx, cloudOpTimeout)
+		defer cancel()
+		endpoint := normalizeEndpoint(m.Endpoint)
+		project, err := s.ensureProject(reqCtx, endpoint)
+		if err != nil {
+			emitError(m.ID, 0, err.Error())
+			return
+		}
+		raw, err := s.roster(reqCtx, endpoint, project)
+		if err != nil {
+			emitError(m.ID, 0, err.Error())
+			return
+		}
+		emit(map[string]any{"id": m.ID, "type": "result", "raw": raw})
+	case "trajectory":
+		if err := s.writeTrajectoryACL(ctx, m.TrajectoryID); err != nil {
+			emitError(m.ID, 0, err.Error())
+			return
+		}
+		emit(map[string]any{"id": m.ID, "type": "result", "ok": true})
+	case "stream":
+		s.handleStream(ctx, m)
+	case "cancel":
+		if cancel, ok := streamCancels.Load(m.Target); ok {
+			cancel.(context.CancelFunc)()
+		}
+		emit(map[string]any{"id": m.ID, "type": "result", "ok": true})
+	default:
+		emitError(m.ID, 0, fmt.Sprintf("unknown op: %s", m.Op))
+	}
+}
+
+func main() {
+	svc := &service{
+		tokens:     &tokenManager{},
+		cloud:      newCloudClient(),
+		aicode:     endpointFrom("", "AGY_DIRECT_AICODE_ENDPOINT", defaultAicodeEndpoint),
+		projects:   make(map[string]*projectCall),
+		aicodeDone: make(chan struct{}),
+	}
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
+	baseCtx, cancelAll := context.WithCancel(context.Background())
+	defer cancelAll()
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var m inMsg
+		if err := json.Unmarshal(line, &m); err != nil {
+			continue
+		}
+		go svc.handle(baseCtx, m)
+	}
+	cancelAll()
+	streamCancels.Range(func(_, value any) bool {
+		if cancel, ok := value.(context.CancelFunc); ok {
+			cancel()
+		}
+		return true
+	})
+}
