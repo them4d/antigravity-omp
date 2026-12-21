@@ -1137,12 +1137,14 @@ class AntigravityDirectTests(unittest.TestCase):
         self.assertEqual(extension(16), bytes.fromhex("000908687474702f312e31"))
         self.assertEqual(len(extension(65037)), 314)
 
-    def test_dynamic_models_include_unknown_roster_sku(self) -> None:
-        roster = make_roster(["gemini-4-neon-high", "gemini-9-test-high"])
+    def test_dynamic_models_group_effort_skus(self) -> None:
+        roster = make_roster(["gemini-4-neon-high", "gemini-9-test-low", "gemini-9-test-high"])
         with MockCloud(roster=roster) as cloud, OmpSandbox(cloud) as box:
             result = box.run_models_find("antigravity")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("gemini-9-test-high", result.stdout)
+            self.assertIn("gemini-9-test", result.stdout)
+            self.assertNotIn("gemini-9-test-low", result.stdout)
+            self.assertNotIn("gemini-9-test-high", result.stdout)
             self.assertIn("gemini-4-neon", result.stdout)
 
     def run_with_downloaded_helper(

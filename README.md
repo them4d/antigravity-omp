@@ -13,8 +13,15 @@ Use your Antigravity (`agy`) account as a model provider in [omp](https://github
 
 ## Install
 
+Add the marketplace:
+
 ```
 /marketplace add them4d/antigravity-omp
+```
+
+Install the plugin:
+
+```
 /marketplace install antigravity@antigravity-omp
 ```
 
@@ -30,10 +37,19 @@ Run `omp models find antigravity` to see the models your account offers.
 
 ## Update
 
+Refresh the catalog:
+
 ```
 /marketplace update antigravity-omp
+```
+
+Upgrade the plugin:
+
+```
 /marketplace upgrade antigravity@antigravity-omp
 ```
+
+Restart omp after the upgrade.
 
 ## Development
 

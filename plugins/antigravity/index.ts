@@ -690,7 +690,8 @@ function resolveWireModel(
 		return { wireId: base, rosterEntry: roster?.[base] };
 	}
 	const routed = model?.thinking?.effortRouting?.[effort];
-	if (typeof routed === "string" && routed.length > 0) {
+	const rosterKnown = Object.keys(roster || {}).length > 0;
+	if (typeof routed === "string" && routed.length > 0 && (!rosterKnown || roster[routed])) {
 		return { wireId: routed, rosterEntry: roster?.[routed] };
 	}
 	const suffix = EFFORT_SUFFIX[effort] || effort;
@@ -1399,41 +1400,74 @@ function buildProviderModels(): any[] {
 	});
 }
 
+const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh"];
+const DISPLAY_EFFORT_SUFFIX = /\s*\(?\b(minimal|low|medium|high|x-?high)\)?$/i;
+
+interface RosterFamily {
+	entries: Record<string, unknown>[];
+	// omp effort -> roster SKU
+	routing: Record<string, string>;
+	grouped: boolean;
+}
+
+// The roster lists each effort of a model as its own SKU (`<family>-<effort>`).
+// omp shows one model per family and routes the chosen effort to its SKU.
 async function fetchDynamicRosterModels(): Promise<any[]> {
 	const roster = await getRoster(endpoint());
 	const staticIds = new Set(MODEL_DEFS.map(def => def.id));
-	const models: any[] = [];
+	const staticNames = new Set(MODEL_DEFS.map(def => def.name));
+	const families = new Map<string, RosterFamily>();
 	for (const [key, entry] of Object.entries(roster || {})) {
 		if (!entry || typeof entry !== "object") continue;
-		if ((entry as Record<string, unknown>).disabled === true) continue;
-		let base = key;
-		for (const suffix of ["minimal", "low", "medium", "high", "xhigh", "max"]) {
-			if (key.endsWith(`-${suffix}`)) {
-				base = key.slice(0, -(suffix.length + 1));
-				break;
-			}
-		}
-		if (staticIds.has(key) || staticIds.has(base)) continue;
 		const details = entry as Record<string, unknown>;
-		const effort = effortFromRosterEntry(details);
-		const reasoning =
-			details.supportsThinking !== false && (details.supportsThinking === true || effort !== undefined);
-		const name =
-			typeof details.displayName === "string" && details.displayName.length > 0
-				? details.displayName
-				: key.replace(/-/g, " ");
-		const maxOutputTokens =
-			typeof details.maxOutputTokens === "number" && details.maxOutputTokens > 0 ? details.maxOutputTokens : 65536;
+		if (details.disabled === true) continue;
+		const suffix = [...EFFORT_ORDER, "max"].find(level => key.endsWith(`-${level}`));
+		const base = suffix ? key.slice(0, -(suffix.length + 1)) : key;
+		if (staticIds.has(key) || staticIds.has(base)) continue;
+		const grouped = suffix !== undefined && suffix !== "max";
+		const id = grouped ? base : key;
+		let family = families.get(id);
+		if (!family) {
+			family = { entries: [], routing: {}, grouped };
+			families.set(id, family);
+		}
+		family.entries.push(details);
+		const effort = grouped ? suffix : effortFromRosterEntry(details);
+		if (effort) family.routing[effort] = key;
+	}
+
+	const models: any[] = [];
+	for (const [id, family] of families) {
+		const first = family.entries[0];
+		const efforts = EFFORT_ORDER.filter(level => family.routing[level]);
+		const reasoning = efforts.length > 0 && family.entries.every(entry => entry.supportsThinking !== false);
+		const displayName = typeof first.displayName === "string" && first.displayName.length > 0 ? first.displayName : "";
+		let name = displayName ? (family.grouped ? displayName.replace(DISPLAY_EFFORT_SUFFIX, "") : displayName) : id;
+		if (staticNames.has(name)) name = `${name} (${id})`;
+		const maxTokens = Math.max(
+			...family.entries.map(entry =>
+				typeof entry.maxOutputTokens === "number" && entry.maxOutputTokens > 0 ? entry.maxOutputTokens : 65536,
+			),
+		);
 		models.push({
-			id: key,
+			id,
 			name,
 			api: API_ID,
 			reasoning,
-			...(reasoning && effort ? { thinking: { mode: "effort", efforts: [effort], defaultLevel: effort } } : {}),
-			input: details.supportsImages === false ? ["text"] : ["text", "image"],
+			...(reasoning
+				? {
+						thinking: {
+							mode: "effort",
+							efforts,
+							defaultLevel: efforts.includes("high") ? "high" : efforts[efforts.length - 1],
+							effortRouting: family.routing,
+						},
+					}
+				: {}),
+			input: family.entries.some(entry => entry.supportsImages === false) ? ["text"] : ["text", "image"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 1048576,
-			maxTokens: maxOutputTokens,
+			maxTokens,
 		});
 	}
 	return models;
