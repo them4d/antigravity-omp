@@ -250,7 +250,7 @@ PY
 ## Automated test suite
 
 `tests/test_antigravity_direct.py` is a standard-library Python `unittest`
-suite (12 offline tests, ~21 s, most of it the real retry backoff). Run from the
+suite (14 offline tests, ~25 s, most of it the real retry backoff). Run from the
 repo root:
 
 ```bash
@@ -289,6 +289,9 @@ credentials and never touches the user's `models.db`. Tests:
 11. Helper download: extension copy without `bin/` downloads from a mock
     release, verifies sha256, caches the binary, answers `PONG`.
 12. Tampered download: omp fails with a sha256 error and `bin/` stays empty.
+13. Helper stream: one attempt only, and Google's error body is surfaced.
+14. Slow stream in print mode: a 3 s model response still finishes instead of
+    draining the event loop mid-request.
 
 The tests never assert user-specific paths or account data; workspace paths are
 temporary directories created at runtime.

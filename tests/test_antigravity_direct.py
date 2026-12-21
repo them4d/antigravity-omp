@@ -698,6 +698,17 @@ class AntigravityDirectTests(unittest.TestCase):
                 elif entry["path"] == "/v1internal:fetchUserInfo":
                     self.assertEqual(entry["body"], {"project": "aicode-consumers"})
 
+    def test_print_mode_waits_for_slow_response(self) -> None:
+        def slow_stream(index: int, body: dict) -> str:
+            time.sleep(3)
+            return PONG_STREAM
+
+        with MockCloud(stream=slow_stream) as cloud, OmpSandbox(cloud) as box:
+            result = box.run("Reply with exactly PONG.", extra_args=["--thinking", "low"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("PONG", result.stdout)
+            self.assertEqual(len(cloud.stream_requests), 1)
+
     def test_tool_call_round_trip(self) -> None:
         events: dict[str, object] = {}
 

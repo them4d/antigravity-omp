@@ -241,6 +241,7 @@ class HelperClient {
 		if (!waiter) return;
 		waiter.cleanup?.();
 		this.waiters.delete(id);
+		if (this.waiters.size === 0) this.proc?.unref?.();
 	}
 
 	private sendRaw(payload: any): void {
@@ -266,6 +267,9 @@ class HelperClient {
 		return new Promise((resolve, reject) => {
 			const waiter: HelperWaiter = { resolve, reject, onChunk, status: 0 };
 			this.waiters.set(id, waiter);
+			// The helper is unref'd while idle; hold the event loop open until every
+			// pending request settles or print mode can exit mid-request.
+			this.proc?.ref?.();
 			if (signal) {
 				const onAbort = () => {
 					if (!this.waiters.has(id)) return;
