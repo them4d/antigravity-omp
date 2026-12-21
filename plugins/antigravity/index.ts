@@ -313,22 +313,56 @@ function getProject(ep: string): Promise<string> {
 	return projectCache.promise;
 }
 
-let rosterCache: { endpoint: string; promise: Promise<Record<string, any>> } | null = null;
-function getRoster(ep: string): Promise<Record<string, any>> {
+interface RosterPayload {
+	models: Record<string, any>;
+	hiddenIds: Set<string>;
+}
+
+function collectHiddenRosterIds(parsed: Record<string, any>): Set<string> {
+	const hidden = new Set<string>();
+	for (const field of [
+		"tabModelIds",
+		"imageGenerationModelIds",
+		"audioTranscriptionModelIds",
+		"musicGenerationModelIds",
+		"ttsModelIds",
+	]) {
+		const list = parsed[field];
+		if (!Array.isArray(list)) continue;
+		for (const id of list) {
+			if (typeof id === "string" && id.length > 0) hidden.add(id);
+		}
+	}
+	if (parsed.deprecatedModelIds && typeof parsed.deprecatedModelIds === "object") {
+		for (const id of Object.keys(parsed.deprecatedModelIds)) {
+			if (id.length > 0) hidden.add(id);
+		}
+	}
+	if (parsed.tieredModelIds && typeof parsed.tieredModelIds === "object") {
+		for (const id of Object.values(parsed.tieredModelIds)) {
+			if (typeof id === "string" && id.length > 0) hidden.add(id);
+		}
+	}
+	return hidden;
+}
+
+let rosterCache: { endpoint: string; promise: Promise<RosterPayload> } | null = null;
+function getRosterPayload(ep: string): Promise<RosterPayload> {
 	if (!rosterCache || rosterCache.endpoint !== ep) {
 		const promise = helper
 			.request("roster", { endpoint: ep })
 			.then(msg => {
 				try {
 					const parsed = JSON.parse(msg.raw || "{}");
-					return parsed && typeof parsed === "object" && parsed.models && typeof parsed.models === "object"
-						? (parsed.models as Record<string, any>)
-						: {};
+					if (!parsed || typeof parsed !== "object") return { models: {}, hiddenIds: new Set<string>() };
+					const models =
+						parsed.models && typeof parsed.models === "object" ? (parsed.models as Record<string, any>) : {};
+					return { models, hiddenIds: collectHiddenRosterIds(parsed) };
 				} catch {
-					return {};
+					return { models: {}, hiddenIds: new Set<string>() };
 				}
 			})
-			.catch(() => ({}));
+			.catch(() => ({ models: {}, hiddenIds: new Set<string>() }));
 		rosterCache = { endpoint: ep, promise };
 	}
 	return rosterCache.promise;
@@ -1378,7 +1412,7 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 	try {
 		const ep = endpoint();
 		const project = await getProject(ep);
-		const roster = await getRoster(ep);
+		const { models: roster } = await getRosterPayload(ep);
 		let effort = pickEffort(model, options);
 		const explicitRosterEntry = roster?.[String(model?.id ?? "")];
 		if (explicitRosterEntry) {
@@ -1696,6 +1730,8 @@ function buildProviderModels(): any[] {
 
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh"];
 const DISPLAY_EFFORT_SUFFIX = /\s*\(?\b(minimal|low|medium|high|x-?high)\)?$/i;
+const HIDDEN_DYNAMIC_ROSTER_RE =
+	/^(?:gemini-pro-orchestrator(?:-|$)|gemini-pro-coordinator$|gemini-flash-worker-agy$|tab_|gemini-nano-banana-)|-(?:tiered|sonar|image)$/;
 
 interface RosterFamily {
 	entries: Record<string, unknown>[];
@@ -1707,7 +1743,7 @@ interface RosterFamily {
 // The roster lists each effort of a model as its own SKU (`<family>-<effort>`).
 // omp shows one model per family and routes the chosen effort to its SKU.
 async function fetchDynamicRosterModels(): Promise<any[]> {
-	const roster = await getRoster(endpoint());
+	const { models: roster, hiddenIds } = await getRosterPayload(endpoint());
 	const staticIds = new Set(MODEL_DEFS.map(def => def.id));
 	const staticNames = new Set(MODEL_DEFS.map(def => def.name));
 	const families = new Map<string, RosterFamily>();
@@ -1718,6 +1754,14 @@ async function fetchDynamicRosterModels(): Promise<any[]> {
 		const suffix = [...EFFORT_ORDER, "max"].find(level => key.endsWith(`-${level}`));
 		const base = suffix ? key.slice(0, -(suffix.length + 1)) : key;
 		if (staticIds.has(key) || staticIds.has(base)) continue;
+		if (
+			hiddenIds.has(key) ||
+			HIDDEN_DYNAMIC_ROSTER_RE.test(key) ||
+			hiddenIds.has(base) ||
+			HIDDEN_DYNAMIC_ROSTER_RE.test(base)
+		) {
+			continue;
+		}
 		const grouped = suffix !== undefined && suffix !== "max";
 		const id = grouped ? base : key;
 		let family = families.get(id);

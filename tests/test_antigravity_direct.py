@@ -1202,13 +1202,37 @@ class AntigravityDirectTests(unittest.TestCase):
         self.assertEqual(len(extension(65037)), 314)
 
     def test_dynamic_models_group_effort_skus(self) -> None:
-        roster = make_roster(["gemini-4-neon-high", "gemini-9-test-low", "gemini-9-test-high"])
+        hidden_by_name = [
+            "gemini-pro-orchestrator",
+            "gemini-pro-orchestrator-neon",
+            "gemini-pro-coordinator",
+            "gemini-flash-worker-agy",
+            "gemini-helium-tiered",
+            "gemini-4-hydrogen-sonar",
+            "gemini-nano-banana-3",
+            "gemini-3.1-flash-image",
+            "tab_flash_lite_preview",
+            "tab_jump_flash_lite_preview",
+        ]
+        hidden_by_field = [
+            "tab-from-field",
+            "gemini-future-deprecated",
+            "gemini-future-tier-slot",
+        ]
+        roster = make_roster(
+            ["gemini-4-neon-high", "gemini-9-test-low", "gemini-9-test-high", *hidden_by_name, *hidden_by_field]
+        )
+        roster["tabModelIds"] = ["tab-from-field"]
+        roster["deprecatedModelIds"] = {"gemini-future-deprecated": {}}
+        roster["tieredModelIds"] = {"pro": "gemini-future-tier-slot"}
         with MockCloud(roster=roster) as cloud, OmpSandbox(cloud) as box:
             result = box.run_models_find("antigravity")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("gemini-9-test", result.stdout)
             self.assertNotIn("gemini-9-test-low", result.stdout)
             self.assertNotIn("gemini-9-test-high", result.stdout)
+            for model_id in [*hidden_by_name, *hidden_by_field]:
+                self.assertNotIn(model_id, result.stdout)
             self.assertIn("gemini-4-neon", result.stdout)
 
     def run_with_downloaded_helper(
