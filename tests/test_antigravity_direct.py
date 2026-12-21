@@ -187,7 +187,7 @@ class MockCloud:
     def __init__(
         self,
         roster: dict | None = None,
-        stream: Callable[[int, dict], str] | None = None,
+        stream: Callable[[int, dict], str | tuple[int, str]] | None = None,
         load_code_assist_script: list[tuple[int, dict]] | None = None,
     ) -> None:
         self.roster = roster if roster is not None else make_roster()
@@ -276,8 +276,10 @@ class MockCloud:
                     out = json.dumps(cloud.roster).encode()
                 elif "streamGenerateContent" in path:
                     produced = PONG_STREAM if cloud.stream is None else cloud.stream(entry["stream_index"], entry["body"] or {})
+                    if isinstance(produced, tuple):
+                        status, produced = produced
                     out = produced.encode() if isinstance(produced, str) else produced
-                    content_type = "text/event-stream"
+                    content_type = "text/event-stream" if status == 200 else "application/json"
                 else:
                     out = b"{}"
                 entry["status"] = status
@@ -929,6 +931,19 @@ class AntigravityDirectTests(unittest.TestCase):
         attempts = self.run_project_with_retry((429, error))
         self.assertEqual([entry["status"] for entry in attempts[:2]], [429, 200])
         self.assertGreaterEqual(attempts[1]["time"] - attempts[0]["time"], 5.9)
+
+    def test_helper_stream_makes_one_attempt_and_reports_google_error(self) -> None:
+        error = json.dumps({"error": {"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"}})
+        with MockCloud(stream=lambda index, body: (429, error)) as cloud:
+            helper = HelperProcess(self.helper, cloud.helper_env())
+            try:
+                message = helper.request({"id": 1, "op": "stream", "body": "{}"})
+            finally:
+                helper.close()
+            self.assertEqual(message.get("type"), "error", message)
+            self.assertEqual(message.get("status"), 429)
+            self.assertIn("RESOURCE_EXHAUSTED", message.get("message", ""))
+            self.assertEqual(len(cloud.stream_requests), 1)
 
     def test_helper_boot_sequence_matches_agy(self) -> None:
         with MockCloud() as cloud:

@@ -380,7 +380,7 @@ func (s *service) send(ctx context.Context, method, target string, body []byte) 
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 		serverDelay = serverRetryDelay(errBody)
-		lastErr = fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		lastErr = fmt.Errorf("HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), errorText(errBody))
 	}
 	return nil, fmt.Errorf("request failed after %d attempts: %w", maxCloudAttempts, lastErr)
 }
@@ -402,6 +402,10 @@ func readErrorText(resp *http.Response) string {
 		return ""
 	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return errorText(data)
+}
+
+func errorText(data []byte) string {
 	text := strings.TrimSpace(string(data))
 	if len(text) > 4000 {
 		text = text[:4000]
@@ -602,8 +606,10 @@ func (s *service) handleStream(ctx context.Context, m inMsg) {
 		cancel()
 	}()
 
+	// One attempt: omp retries model requests itself, and retrying here as well
+	// would multiply every failure (7 helper attempts x 10 omp retries).
 	endpoint := normalizeEndpoint(m.Endpoint)
-	resp, err := s.send(streamCtx, http.MethodPost, endpoint+"/v1internal:streamGenerateContent?alt=sse", []byte(m.Body))
+	resp, err := s.sendOnce(streamCtx, http.MethodPost, endpoint+"/v1internal:streamGenerateContent?alt=sse", []byte(m.Body))
 	if err != nil {
 		if streamCtx.Err() != nil {
 			emitError(m.ID, 0, "aborted")
