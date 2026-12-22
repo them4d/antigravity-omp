@@ -1724,41 +1724,8 @@ const MODEL_DEFS: ModelDefinition[] = [
 	},
 ];
 
-function buildProviderModels(): any[] {
-	return MODEL_DEFS.map(def => {
-		const thinking =
-			def.reasoning && def.efforts.length > 0
-				? {
-						mode: "effort",
-						efforts: def.efforts,
-						...(def.defaultLevel ? { defaultLevel: def.defaultLevel } : {}),
-						effortRouting: Object.fromEntries(def.efforts.map(e => [e, `${def.id}-${EFFORT_SUFFIX[e] || e}`])),
-					}
-				: undefined;
-		const effective = resolveEffectiveCost(def.cost, Date.now());
-		const cost: ModelCost = def.cost.timeBased
-			? {
-					input: effective.input,
-					output: effective.output,
-					cacheRead: effective.cacheRead,
-					cacheWrite: effective.cacheWrite,
-					timeBased: def.cost.timeBased,
-				}
-			: { ...def.cost };
-		return {
-			id: def.id,
-			name: def.name,
-			api: API_ID,
-			reasoning: def.reasoning,
-			...(thinking ? { thinking } : {}),
-			input: def.input || ["text", "image"],
-			cost,
-			pricingStatus: "included",
-			contextWindow: def.contextWindow,
-			maxTokens: def.maxTokens,
-		};
-	});
-}
+const MODEL_DEFS_BY_ID = new Map(MODEL_DEFS.map(def => [def.id, def]));
+const MODEL_DEF_NAMES = new Set(MODEL_DEFS.map(def => def.name));
 
 const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh"];
 const DISPLAY_EFFORT_SUFFIX = /\s*\(?\b(minimal|low|medium|high|x-?high)\)?$/i;
@@ -1772,20 +1739,38 @@ interface RosterFamily {
 	grouped: boolean;
 }
 
-// The roster lists each effort of a model as its own SKU (`<family>-<effort>`).
-// omp shows one model per family and routes the chosen effort to its SKU.
-async function fetchDynamicRosterModels(): Promise<any[]> {
+interface ProviderModel {
+	id: string;
+	name: string;
+	api: string;
+	reasoning: boolean;
+	thinking?: {
+		mode: "effort";
+		efforts: string[];
+		defaultLevel?: string;
+		effortRouting: Record<string, string>;
+	};
+	input: ("text" | "image")[];
+	cost: ModelCost;
+	pricingStatus: "included";
+	contextWindow: number;
+	maxTokens: number;
+}
+
+// The roster decides which models exist (like agy). MODEL_DEFS enriches known
+// families with pricing, names, context windows, and default effort levels.
+// Effort SKUs (`<family>-<effort>`) are grouped under one model ID.
+async function fetchDynamicRosterModels(): Promise<ProviderModel[]> {
 	const { models: roster, hiddenIds } = await getRosterPayload(endpoint());
-	const staticIds = new Set(MODEL_DEFS.map(def => def.id));
-	const staticNames = new Set(MODEL_DEFS.map(def => def.name));
 	const families = new Map<string, RosterFamily>();
 	for (const [key, entry] of Object.entries(roster || {})) {
 		if (!entry || typeof entry !== "object") continue;
 		const details = entry as Record<string, unknown>;
 		if (details.disabled === true) continue;
-		const suffix = [...EFFORT_ORDER, "max"].find(level => key.endsWith(`-${level}`));
+		// Preserve exact metadata IDs that end with an effort token (e.g. gpt-oss-120b-medium).
+		const exactMeta = MODEL_DEFS_BY_ID.has(key);
+		const suffix = exactMeta ? undefined : [...EFFORT_ORDER, "max"].find(level => key.endsWith(`-${level}`));
 		const base = suffix ? key.slice(0, -(suffix.length + 1)) : key;
-		if (staticIds.has(key) || staticIds.has(base)) continue;
 		if (
 			hiddenIds.has(key) ||
 			HIDDEN_DYNAMIC_ROSTER_RE.test(key) ||
@@ -1806,19 +1791,45 @@ async function fetchDynamicRosterModels(): Promise<any[]> {
 		if (effort) family.routing[effort] = key;
 	}
 
-	const models: any[] = [];
+	const now = Date.now();
+	const models: ProviderModel[] = [];
 	for (const [id, family] of families) {
+		const meta = MODEL_DEFS_BY_ID.get(id);
 		const first = family.entries[0];
 		const efforts = EFFORT_ORDER.filter(level => family.routing[level]);
-		const reasoning = efforts.length > 0 && family.entries.every(entry => entry.supportsThinking !== false);
+		const reasoning = meta
+			? meta.reasoning && efforts.length > 0
+			: efforts.length > 0 && family.entries.every(entry => entry.supportsThinking !== false);
 		const displayName = typeof first.displayName === "string" && first.displayName.length > 0 ? first.displayName : "";
-		let name = displayName ? (family.grouped ? displayName.replace(DISPLAY_EFFORT_SUFFIX, "") : displayName) : id;
-		if (staticNames.has(name)) name = `${name} (${id})`;
-		const maxTokens = Math.max(
+		let name =
+			meta?.name ?? (displayName ? (family.grouped ? displayName.replace(DISPLAY_EFFORT_SUFFIX, "") : displayName) : id);
+		if (!meta && MODEL_DEF_NAMES.has(name)) name = `${name} (${id})`;
+		const rosterMaxTokens = Math.max(
+			0,
 			...family.entries.map(entry =>
-				typeof entry.maxOutputTokens === "number" && entry.maxOutputTokens > 0 ? entry.maxOutputTokens : 65536,
+				typeof entry.maxOutputTokens === "number" && entry.maxOutputTokens > 0 ? entry.maxOutputTokens : 0,
 			),
 		);
+		const maxTokens = rosterMaxTokens > 0 ? rosterMaxTokens : (meta?.maxTokens ?? 65536);
+		let cost: ModelCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		if (meta) {
+			const effective = resolveEffectiveCost(meta.cost, now);
+			cost = meta.cost.timeBased
+				? {
+						input: effective.input,
+						output: effective.output,
+						cacheRead: effective.cacheRead,
+						cacheWrite: effective.cacheWrite,
+						timeBased: meta.cost.timeBased,
+					}
+				: { ...meta.cost };
+		}
+		const defaultLevel =
+			meta?.defaultLevel && efforts.includes(meta.defaultLevel)
+				? meta.defaultLevel
+				: efforts.includes("high")
+					? "high"
+					: efforts[efforts.length - 1];
 		models.push({
 			id,
 			name,
@@ -1829,15 +1840,15 @@ async function fetchDynamicRosterModels(): Promise<any[]> {
 						thinking: {
 							mode: "effort",
 							efforts,
-							defaultLevel: efforts.includes("high") ? "high" : efforts[efforts.length - 1],
+							defaultLevel,
 							effortRouting: family.routing,
 						},
 					}
 				: {}),
-			input: family.entries.some(entry => entry.supportsImages === false) ? ["text"] : ["text", "image"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			input: meta?.input ?? (family.entries.some(entry => entry.supportsImages === false) ? ["text"] : ["text", "image"]),
+			cost,
 			pricingStatus: "included",
-			contextWindow: 1048576,
+			contextWindow: meta?.contextWindow ?? 1048576,
 			maxTokens,
 		});
 	}
@@ -2008,7 +2019,7 @@ export default function antigravityDirectExtension(pi: any): void {
 			});
 			return stream;
 		},
-		models: buildProviderModels(),
+		models: [],
 		fetchDynamicModels: async () => {
 			try {
 				return await fetchDynamicRosterModels();

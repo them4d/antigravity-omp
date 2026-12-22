@@ -1234,6 +1234,9 @@ class AntigravityDirectTests(unittest.TestCase):
             self.assertNotIn("gemini-9-test-high", result.stdout)
             for model_id in [*hidden_by_name, *hidden_by_field]:
                 self.assertNotIn(model_id, result.stdout)
+            # MODEL_DEFS entries absent from the roster must not appear.
+            self.assertNotIn("gpt-oss-120b-medium", result.stdout)
+            self.assertNotIn("gemini-4-carbon", result.stdout)
             self.assertIn("gemini-4-neon", result.stdout)
 
     def run_with_downloaded_helper(
@@ -1283,11 +1286,20 @@ class AntigravityDirectTests(unittest.TestCase):
         self.assertIn(release.path, release.hits)
 
     def test_models_expose_pricing_and_status(self) -> None:
-        with MockCloud() as cloud, OmpSandbox(cloud) as box:
+        roster = make_roster([
+            "gemini-4-neon-high",
+            "gemini-4-carbon-high",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-high",
+            "gpt-oss-120b-medium",
+            "gemini-3.8-flash-high",
+        ])
+        with MockCloud(roster=roster) as cloud, OmpSandbox(cloud) as box:
             result = box.run_models_json("antigravity")
             self.assertEqual(result.returncode, 0, result.stderr)
             payload = json.loads(result.stdout)
             by_id = {model["id"]: model for model in payload["models"]}
+            self.assertNotIn("gemini-4-argon", by_id)
             self.assertEqual(by_id["gemini-4-neon"]["cost"]["input"], 3)
             self.assertEqual(by_id["gemini-4-neon"]["cost"]["output"], 15)
             self.assertEqual(by_id["gemini-4-neon"]["cost"]["cacheRead"], 0.15)
@@ -1296,6 +1308,7 @@ class AntigravityDirectTests(unittest.TestCase):
             self.assertEqual(by_id["claude-opus-5-5"]["cost"]["cacheWrite"], 5)
             self.assertEqual(by_id["claude-sonnet-5-5"]["cost"]["cacheRead"], 0.1)
             self.assertEqual(by_id["gpt-oss-120b-medium"]["cost"]["input"], 0.03)
+            self.assertFalse(by_id["gpt-oss-120b-medium"]["reasoning"])
             # omp reports "fixed" whenever any token price leg is non-zero.
             self.assertEqual(by_id["gemini-4-neon"].get("pricingStatus"), "fixed")
             flash = by_id["gemini-3.8-flash"]
