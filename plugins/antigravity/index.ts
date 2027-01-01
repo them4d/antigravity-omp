@@ -6,16 +6,12 @@
  * envelope, SSE response envelope, and a Go 1.28 transport whose TLS ClientHello
  * (including GREASE ECH and the P-384 fallback key share) matches the CLI's.
  *
- * Transport/auth live in a Go 1.28rc1 helper built from ./helper. The helper
- * binary is pinned by sha256 in helper.lock.json and cached outside the plugin
- * directory under ~/.omp/cache/antigravity-omp/<tag>/ (or AGY_DIRECT_HELPER_CACHE_DIR)
- * so plugin upgrades never hit a locked helper binary on Windows. The helper reads the signed-in agy
+ * The helper reads the signed-in agy
  * credential from the user's credential store (or the fallback file) and
  * refreshes it with agy's public installed-application OAuth client. No agy CLI
  * process is spawned.
  */
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
-import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -25,10 +21,6 @@ const EXTENSION_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AGY_SYSTEM_PROMPT_PREFIX = fs
 	.readFileSync(path.join(EXTENSION_DIR, "agy-system-prompt.txt"), "utf8")
 	.replace(/\n+$/, "");
-const HELPER_LOCK_PATH = path.join(EXTENSION_DIR, "helper.lock.json");
-const HELPER_BIN_DIR = path.join(EXTENSION_DIR, "bin");
-const HELPER_ASSET_KEY = `${process.platform}-${process.arch}`;
-const HELPER_HINT = "build it with helper/build.sh or set AGY_DIRECT_HELPER to a helper binary path";
 
 const DEFAULT_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
 const PROVIDER_ID = "antigravity";
@@ -39,197 +31,48 @@ function endpoint(): string {
 	return (process.env.AGY_DIRECT_ENDPOINT || DEFAULT_ENDPOINT).replace(/\/+$/, "");
 }
 
-// ---------------------------------------------------------------------------
-// Helper binary resolution: AGY_DIRECT_HELPER, else tag-versioned cache outside
-// the plugin dir (so Windows upgrades never hit a locked helper), else bin/
-// (copied to the cache on Windows), else the pinned GitHub release asset.
-// ---------------------------------------------------------------------------
-
-interface HelperAsset {
-	name: string;
-	sha256: string;
-}
-
-interface HelperLock {
-	tag: string;
-	repository: string;
-	assets: Record<string, HelperAsset>;
-}
-
-async function fileSha256(file: string): Promise<string | undefined> {
-	try {
-		return createHash("sha256").update(await fs.promises.readFile(file)).digest("hex");
-	} catch {
-		return undefined;
-	}
-}
-
-async function installHelperBytes(target: string, bytes: Uint8Array, expectedSha256: string): Promise<void> {
-	const dir = path.dirname(target);
-	await fs.promises.mkdir(dir, { recursive: true });
-	const temp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
-	try {
-		await fs.promises.writeFile(temp, bytes);
-		await fs.promises.chmod(temp, 0o755);
-		try {
-			await fs.promises.rename(temp, target);
-		} catch (error) {
-			// Another process installed the asset first and may be running it.
-			if ((await fileSha256(target)) !== expectedSha256) throw error;
-		}
-	} finally {
-		await fs.promises.rm(temp, { force: true });
-	}
-}
-
-async function downloadHelper(lock: HelperLock, asset: HelperAsset, target: string): Promise<void> {
-	const base = (
-		process.env.AGY_DIRECT_HELPER_BASE_URL || `https://github.com/${lock.repository}/releases/download`
-	).replace(/\/+$/, "");
-	const url = `${base}/${lock.tag}/${asset.name}`;
-	let bytes: Uint8Array;
-	try {
-		const response = await fetch(url);
-		if (!response.ok) throw new Error(`HTTP ${response.status}`);
-		bytes = new Uint8Array(await response.arrayBuffer());
-	} catch (error) {
-		const reason = error instanceof Error ? error.message : String(error);
-		throw new Error(`antigravity: helper download from ${url} failed (${reason}); ${HELPER_HINT}`);
-	}
-	const actual = createHash("sha256").update(bytes).digest("hex");
-	if (actual !== asset.sha256) {
-		throw new Error(
-			`antigravity: helper from ${url} has sha256 ${actual}, helper.lock.json pins ${asset.sha256}; ${HELPER_HINT}`,
-		);
-	}
-	await installHelperBytes(target, bytes, asset.sha256);
-}
-
-async function pruneOldHelperCaches(cacheRoot: string, currentTag: string): Promise<void> {
-	let entries: string[];
-	try {
-		entries = await fs.promises.readdir(cacheRoot);
-	} catch {
-		return;
-	}
-	for (const entry of entries) {
-		if (entry === currentTag || !entry.startsWith("helper-")) continue;
-		// A live omp session may still hold an older helper open on Windows.
-		await fs.promises.rm(path.join(cacheRoot, entry), { recursive: true, force: true }).catch(() => {});
-	}
-}
-
-async function locateHelper(): Promise<string> {
-	const explicit = process.env.AGY_DIRECT_HELPER;
-	if (explicit) return explicit;
-	let lock: HelperLock;
-	try {
-		lock = JSON.parse(await fs.promises.readFile(HELPER_LOCK_PATH, "utf8"));
-	} catch (error) {
-		const reason = error instanceof Error ? error.message : String(error);
-		throw new Error(`antigravity: cannot read ${HELPER_LOCK_PATH} (${reason}); ${HELPER_HINT}`);
-	}
-	const asset = lock.assets?.[HELPER_ASSET_KEY];
-	if (!asset) throw new Error(`antigravity: helper.lock.json has no helper for ${HELPER_ASSET_KEY}; ${HELPER_HINT}`);
-	const cacheRoot =
-		process.env.AGY_DIRECT_HELPER_CACHE_DIR || path.join(os.homedir(), ".omp", "cache", "antigravity-omp");
-	const target = path.join(cacheRoot, lock.tag, asset.name);
-	if ((await fileSha256(target)) !== asset.sha256) {
-		const localBin = path.join(HELPER_BIN_DIR, asset.name);
-		if ((await fileSha256(localBin)) === asset.sha256) {
-			if (process.platform !== "win32") return localBin;
-			await installHelperBytes(target, await fs.promises.readFile(localBin), asset.sha256);
-		} else {
-			await downloadHelper(lock, asset, target);
-		}
-	}
-	await pruneOldHelperCaches(cacheRoot, lock.tag);
-	return target;
-}
-
-let helperPathPromise: Promise<string> | null = null;
-function resolveHelperPath(): Promise<string> {
-	helperPathPromise ??= locateHelper().catch(error => {
-		helperPathPromise = null;
-		throw error;
-	});
-	return helperPathPromise;
-}
-
-// ---------------------------------------------------------------------------
-// Helper process client (newline-delimited JSON on stdio)
-// ---------------------------------------------------------------------------
-
 interface HelperWaiter {
 	resolve: (value: any) => void;
 	reject: (error: any) => void;
-	onChunk?: (bytes: Buffer) => void;
+	onChunk?: (bytes: Uint8Array) => void;
 	status: number;
 	cleanup?: () => void;
 }
 
 class HelperClient {
-	private proc: any = null;
+	private worker: Worker | null = null;
+	private ready: Promise<void> | null = null;
 	private nextId = 1;
 	private waiters = new Map<number, HelperWaiter>();
-	private buffer = "";
-	private starting: Promise<void> | null = null;
 
-	async start(): Promise<void> {
-		if (this.proc) return;
-		if (this.starting) return this.starting;
-		this.starting = (async () => {
-			const helperPath = await resolveHelperPath();
-			const proc = Bun.spawn([helperPath], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-			proc.unref();
-			this.proc = proc;
-			proc.exited.then((code: number) => {
-				if (this.proc !== proc) return;
-				this.proc = null;
-				for (const [id, waiter] of this.waiters) {
-					waiter.cleanup?.();
-					this.waiters.delete(id);
-					waiter.reject(new Error(`antigravity helper exited (code ${code})`));
-				}
-			});
-			void this.readLoop(proc);
-			void this.drainErrors(proc);
-		})().finally(() => {
-			this.starting = null;
-		});
-		return this.starting;
+	private start(): Promise<void> {
+		if (this.ready) return this.ready;
+		// A Worker otherwise gets omp's startup environment, so an AGY_DIRECT_* override
+		// set later would reach endpoint() here but not the helper.
+		const worker = new Worker(new URL("./helper-worker.ts", import.meta.url).href, { env: { ...process.env } });
+		this.worker = worker;
+		const { promise, resolve, reject } = Promise.withResolvers<void>();
+		worker.onmessage = ({ data }) => (data.type === "ready" ? resolve() : this.onMessage(data));
+		worker.onerror = event => {
+			// Bun puts a source excerpt around the thrown error's own "error: ..." line.
+			const reason = /^error: (.*)$/m.exec(event.message)?.[1] ?? event.message;
+			const error = new Error(`antigravity helper failed: ${reason}`);
+			reject(error);
+			this.fail(worker, error);
+		};
+		this.ready = promise;
+		return promise;
 	}
 
-	private async drainErrors(proc: any): Promise<void> {
-		try {
-			for await (const chunk of proc.stderr) {
-				try {
-					process.stderr.write(`[antigravity-direct helper] ${new TextDecoder().decode(chunk)}`);
-				} catch {}
-			}
-		} catch {}
-	}
-
-	private async readLoop(proc: any): Promise<void> {
-		const decoder = new TextDecoder();
-		try {
-			for await (const chunk of proc.stdout) {
-				this.buffer += decoder.decode(chunk, { stream: true });
-				let idx: number;
-				while ((idx = this.buffer.indexOf("\n")) >= 0) {
-					const line = this.buffer.slice(0, idx).trim();
-					this.buffer = this.buffer.slice(idx + 1);
-					if (!line) continue;
-					let msg: any;
-					try {
-						msg = JSON.parse(line);
-					} catch {
-						continue;
-					}
-					this.onMessage(msg);
-				}
-			}
-		} catch {}
+	private fail(worker: Worker, error: Error): void {
+		if (this.worker !== worker) return;
+		this.worker = null;
+		this.ready = null;
+		worker.terminate();
+		for (const [id, waiter] of this.waiters) {
+			this.finish(id);
+			waiter.reject(error);
+		}
 	}
 
 	private onMessage(msg: any): void {
@@ -241,8 +84,7 @@ class HelperClient {
 		}
 		if (msg.type === "chunk") {
 			try {
-				const bytes = Buffer.from(msg.b64 || "", "base64");
-				waiter.onChunk?.(bytes);
+				waiter.onChunk?.(msg.bytes);
 			} catch (error) {
 				this.finish(msg.id);
 				this.sendCancel(msg.id);
@@ -273,13 +115,12 @@ class HelperClient {
 		if (!waiter) return;
 		waiter.cleanup?.();
 		this.waiters.delete(id);
-		if (this.waiters.size === 0) this.proc?.unref?.();
+		if (this.waiters.size === 0) this.worker?.unref();
 	}
 
 	private sendRaw(payload: any): void {
-		if (!this.proc) throw new Error("antigravity helper is not running");
-		this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
-		this.proc.stdin.flush();
+		if (!this.worker) throw new Error("antigravity helper is not running");
+		this.worker.postMessage(payload);
 	}
 
 	private sendCancel(target: number): void {
@@ -291,7 +132,7 @@ class HelperClient {
 	async request(
 		op: string,
 		payload: Record<string, unknown>,
-		onChunk?: (bytes: Buffer) => void,
+		onChunk?: (bytes: Uint8Array) => void,
 		signal?: AbortSignal,
 	): Promise<any> {
 		await this.start();
@@ -301,7 +142,7 @@ class HelperClient {
 			this.waiters.set(id, waiter);
 			// The helper is unref'd while idle; hold the event loop open until every
 			// pending request settles or print mode can exit mid-request.
-			this.proc?.ref?.();
+			this.worker?.ref();
 			if (signal) {
 				const onAbort = () => {
 					if (!this.waiters.has(id)) return;
@@ -1212,14 +1053,15 @@ async function runStreamSegment(
 	};
 	signal?.addEventListener("abort", onCallerAbort, { once: true });
 
+	const decoder = new TextDecoder();
 	armTimer(firstEventTimeoutMs, true);
 	try {
 		await helper.request(
 			"stream",
 			{ endpoint: ep, body: requestText },
-			(chunk: Buffer) => {
+			chunk => {
 				if (chunk.length > 0) armTimer(idleTimeoutMs, false);
-				feed(chunk.toString("utf8"));
+				feed(decoder.decode(chunk, { stream: true }));
 			},
 			segmentController.signal,
 		);

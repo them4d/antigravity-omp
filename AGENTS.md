@@ -25,7 +25,8 @@ without spawning the `agy` CLI, while keeping omp's own agent features intact.
 - Never leave mock data in omp's model cache: after any omp run that is not
   isolated with `PI_CODING_AGENT_DIR`, delete `model_cache` rows where
   `provider_id='antigravity'` from `~/.omp/agent/models.db`.
-- Never commit helper binaries. `bin/` is a gitignored cache.
+- `plugins/antigravity/helper.wasm.br` and `wasm_exec.js` are the only committed
+  build output. Only `helper/build.sh` writes them, and CI rebuilds and compares.
 
 ## Deliverable layout
 
@@ -35,66 +36,62 @@ plugins/antigravity/
   package.json             plugin manifest (`omp.extensions: ["./index.ts"]`, version)
   index.ts                 omp extension: provider "antigravity", API "antigravity-ccpa"
   agy-system-prompt.txt    static prefix of agy 1.6.1 system prompt (ends at </cli_overrides>)
-  helper.lock.json         release tag + sha256 of each helper binary (written by build.sh)
+  helper-worker.ts         Worker that runs helper.wasm.br: sockets, CA roots, credential store
+  helper.wasm.br           build output of helper/, Brotli-compressed (committed)
+  wasm_exec.js             Go's JS runtime for the pinned toolchain (committed copy)
   helper/
     go.mod                 module antigravitydirect, `go 1.28`, `toolchain go1.28rc1` (TLS parity)
-    main.go                stdio JSON-lines helper: auth, project, roster, boot traffic, ACL, stream, retry
-    cred_windows.go        Credential Manager reader (target gemini:antigravity-unified)
-    cred_other.go          file fallback (~/.gemini/antigravity-cli/antigravity-oauth-token)
-    build.sh               reproducible build of all six helpers + helper.lock.json
-  bin/                     gitignored helper cache (built locally or downloaded)
-.github/workflows/helper-release.yml   publishes the helpers as a GitHub release
+    main.go                platform-free helper: auth, project, roster, boot traffic, ACL, stream, retry
+    host_js.go             host seam to helper-worker.ts: messages, dialer, roots, credential, AES order
+    host_stub_test.go      native stand-ins for the seam, so `go test` runs
+    build.sh               reproducible build of helper.wasm.br + wasm_exec.js
+.gitattributes             helper.wasm.br is binary; wasm_exec.js and *.sh stay LF
+.github/workflows/helper-check.yml     go test, rebuild, compare with the committed output
 tools/agy_parity.py        opt-in wire diff: installed agy vs omp+helper, both on a mock
 tests/test_antigravity_direct.py       offline unittest suite
+tests/helper_stdio.ts      JSON-lines bridge from the suite to helper-worker.ts
 ```
 
 Users install it from the marketplace: `/marketplace add them4d/antigravity-omp`,
-then `/marketplace install antigravity@antigravity-omp`. The plugin cache has no
-`bin/`, so the helper is downloaded on first use. omp does not auto-load the
-plugin when its cwd is this repo; load it explicitly with
-`omp --no-extensions -e plugins/antigravity/index.ts`. Linux helpers are static
-(`CGO_ENABLED=0`) so they cover omp's glibc and musl targets.
+then `/marketplace install antigravity@antigravity-omp`. The helper comes with the
+plugin; nothing is downloaded on first use. Commit `helper.wasm.br` as a plain git
+file, not with LFS: without git-lfs, users would get a pointer file. omp does not
+auto-load the plugin when its cwd is this repo; load it explicitly with
+`omp --no-extensions -e plugins/antigravity/index.ts`.
 
 When you change anything users install, bump `version` in both
 `plugins/antigravity/package.json` and `.omp-plugin/marketplace.json`.
 `/marketplace upgrade` only reinstalls when the catalog version changes.
 
-## Helper distribution
+## Helper build and runtime
 
-- `helper/build.sh` builds win32/linux/darwin × x64/arm64 with
-  `CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags=-buildid=`
-  (`GOAMD64=v1`, `GOARM64=v8.0`, `GOTOOLCHAIN` = go.mod's `toolchain` line) into
-  `bin/`, then writes `helper.lock.json`:
-  `{"tag": "helper-<12 hex>", "repository": "them4d/antigravity-omp", "assets": {"<platform>-<arch>": {"name", "sha256"}}}`.
-  The tag is the first 12 hex digits of the sha256 over the sorted asset sha256
-  list (one hex digest per line), so it changes exactly when a binary changes.
-  Builds are reproducible: two runs, and a cold `GOCACHE`, give the same lock.
+- `helper/build.sh` builds the wasm with `GOOS=js GOARCH=wasm CGO_ENABLED=0
+  GOEXPERIMENT=nojsonv2 go build -trimpath -buildvcs=false
+  -ldflags="-s -w -buildid= -checklinkname=0"` (`GOTOOLCHAIN` = go.mod's
+  `toolchain` line) and copies that toolchain's `wasm_exec.js`. Windows and Linux
+  builds are byte-identical. `nojsonv2` saves 0.9 MB. Do not use the
+  `nethttpomithttp2` tag to save more: it changes the OAuth refresh ALPN.
 - Any Go ≥ 1.21 works as the launcher; it fetches go1.28rc1 itself.
   **Go 1.27.x does not reproduce agy's TLS ClientHello** (no GREASE ECH, sends
   `signature_algorithms_cert`, different curve order/key shares).
-- After changing `helper/`, run `bash helper/build.sh` and commit
-  `helper.lock.json` (never `bin/`).
-- `.github/workflows/helper-release.yml` (push to main touching `helper/**` or
-  `helper.lock.json`, or manual): runs `build.sh`, fails if the rebuilt
-  `helper.lock.json` differs from the committed one (reproducibility gate),
-  creates release `<tag>` if missing, and uploads the six assets (`--clobber`,
-  so reruns are idempotent).
-- `index.ts` resolves the helper once per process, in order (cache root is
-  `AGY_DIRECT_HELPER_CACHE_DIR` or `~/.omp/cache/antigravity-omp`, keeping the
-  plugin dir free of running binaries so Windows upgrades don't hit `EPERM`):
-  1. `AGY_DIRECT_HELPER` (explicit path, used as is);
-  2. `<cacheRoot>/<tag>/<asset>` if its sha256 equals the lock;
-  3. `bin/<asset>` if its sha256 equals the lock (copied into
-     `<cacheRoot>/<tag>/<asset>` on Windows so `bin/` is never locked);
-  4. download `${AGY_DIRECT_HELPER_BASE_URL || https://github.com/<repository>/releases/download}/<tag>/<asset>`,
-     verify sha256, write a unique temp file in `<cacheRoot>/<tag>/`, chmod 755,
-     rename into place (if another process won the rename, re-verify and use its
-     file). A hash mismatch is an error and leaves nothing behind. Concurrent
-     callers share one download. Errors name `helper/build.sh` and
-     `AGY_DIRECT_HELPER`.
-  After resolving a cached/downloaded helper, older `helper-*` tag directories
-  under `<cacheRoot>` are pruned best-effort (ignoring lock errors).
-  The download goes to GitHub only, never to Google.
+- `build.sh` then compresses the wasm with Node's Brotli (`NODE` picks another
+  runtime): 10.5 MB becomes 2.0 MB, and the Worker unpacks it at startup. Brotli
+  output varies with the library version, so `build.sh` keeps a committed file that
+  already unpacks to the same wasm.
+- After changing `helper/`, run `bash helper/build.sh` and commit `helper.wasm.br`
+  and `wasm_exec.js`. `.github/workflows/helper-check.yml` fails if a rebuild
+  differs from them. Releases named `helper-*` serve plugin versions up to 0.1.10;
+  leave them published.
+- `index.ts` starts one Worker on the first request. It holds omp's event loop
+  open only while a request is pending. If the Worker fails, every pending request
+  fails and the next one starts a new Worker.
+- Go keeps HTTP and TLS; `helper-worker.ts` only moves bytes over `node:net`, so
+  the ClientHello stays Go's. Both HTTP clients must use `dialHost` and
+  `hostRoots()`: without a dialer, net/http on js/wasm sends requests through Bun's
+  `fetch`, with Bun's fingerprint.
+- CA roots are Bun's default list (including `NODE_EXTRA_CA_CERTS`) plus the OS store.
+- The helper sees only `AGY_DIRECT_*` and `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
+  (either case). `ANTIGRAVITY_GEMINI_DIR` is read by `helper-worker.ts`.
 
 ## Protocol/parity facts (agy 1.6.1, captured offline)
 
@@ -121,7 +118,11 @@ mock via `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL`, agy's own logs, and IDA.
   agy on both hosts: 1857 bytes at IP endpoint, 13 cipher suites same order,
   extensions `[11,65281,23,18,65037(ECH 314),5,10,13,16,43,51]`, groups
   `[4588,4587,4589,24,25,29,23]`, key shares `[4588:1216, 24:97]`, ALPN `http/1.1`.
-- Boot, once per helper process, after the first `loadCodeAssist`
+  crypto/tls sees no AES hardware on wasm and would offer ChaCha20 first, so
+  `host_js.go` sets `hasAESGCMHardwareSupport` through `go:linkname`.
+- OAuth refresh: a clone of Go's `http.DefaultTransport`, so its ClientHello is
+  that of Go's default client, with ALPN `h2`, `http/1.1`.
+- Boot, once per helper Worker, after the first `loadCodeAssist`
   (`{"metadata":{"ideType":"ANTIGRAVITY"}}`; a second one with
   `cloudaicompanionProject` when there is no `paidTier`). Cloud Code, phases in
   order, calls within a phase concurrent, bodies `{"project": <project>}`:
@@ -134,7 +135,7 @@ mock via `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL`, agy's own logs, and IDA.
   GET `/v1alpha:fetchConfig`×3, GET `/v1alpha:fetchLicenses`×1 (agy logs "CCPA
   routed this account to AICode"; our order within the AICode set is a guess).
 - Periodic: every 6 minutes after boot, `fetchAvailableModels` then
-  `loadCodeAssist`, for the life of the helper process.
+  `loadCodeAssist`, for the life of the helper Worker.
 - Per trajectory, once, right before its first `streamGenerateContent`: AICode
   POST `/v1internal:writeTrajectoryAcls` `{"trajectoryId": "<trajectoryId>"}`
   (helper op `trajectory`). It waits up to 10 s for the AICode boot calls and
@@ -257,20 +258,20 @@ PY
 ## Automated test suite
 
 `tests/test_antigravity_direct.py` is a standard-library Python `unittest`
-suite (14 offline tests, ~25 s, most of it the real retry backoff). Run from the
-repo root:
+suite (20 offline tests; the real retry backoff takes about 10 s of the run). Run
+from the repo root:
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-It needs the helper in `bin/` matching `helper.lock.json` (run
-`helper/build.sh`) and skips with that hint otherwise. It isolates omp with a
-temporary `PI_CODING_AGENT_DIR`, explicit `--no-extensions -e <index.ts>`, mock
-`AGY_DIRECT_ENDPOINT` / `AGY_DIRECT_AICODE_ENDPOINT` (mock path prefix
-`/aicode`), `AGY_DIRECT_TOKEN=test-token`, and `AGY_DIRECT_HELPER_BASE_URL`
-pointed at the mock so nothing reaches GitHub; it never reads or sends live
-credentials and never touches the user's `models.db`. Tests:
+It tests the committed `helper.wasm.br`, so run `helper/build.sh` after changing
+`helper/`. It isolates omp with a temporary `PI_CODING_AGENT_DIR`, explicit
+`--no-extensions -e <index.ts>`, mock `AGY_DIRECT_ENDPOINT` /
+`AGY_DIRECT_AICODE_ENDPOINT` (mock path prefix `/aicode`), and
+`AGY_DIRECT_TOKEN=test-token`; it never reads or sends live credentials and never
+touches the user's `models.db`. Helper-level tests run `helper-worker.ts` on omp's
+own Bun (`BUN_BE_BUN=1 omp tests/helper_stdio.ts`). Tests:
 
 1. Text turn: `PONG`, header order, exact UA on every request of both hosts,
    envelope/request key order, model/labels/`model_enum`, `sessionId` as a
@@ -293,12 +294,17 @@ credentials and never touches the user's `models.db`. Tests:
 9. TLS ClientHello shape: 1857-byte record, cipher order, extension list
    (incl. GREASE-ECH len 314), groups, key shares, ALPN `http/1.1`.
 10. Dynamic roster models: an unknown roster SKU appears in `omp models find`.
-11. Helper download: extension copy without `bin/` downloads from a mock
-    release, verifies sha256, caches the binary, answers `PONG`.
-12. Tampered download: omp fails with a sha256 error and `bin/` stays empty.
-13. Helper stream: one attempt only, and Google's error body is surfaced.
-14. Slow stream in print mode: a 3 s model response still finishes instead of
+11. Helper stream: one attempt only, and Google's error body is surfaced.
+12. Slow stream in print mode: a 3 s model response still finishes instead of
     draining the event loop mid-request.
+13. Model list: pricing and status per model.
+14. Stream usage: token counts and cost.
+15. Usage report: quota windows, and the exact header order and UA.
+16. Usage report: subscription plan.
+17. Incomplete stream: a stream without a finish reason is an error.
+18. Empty completion: retried once, then succeeds.
+19. First-event timeout: a stalled stream errors instead of hanging.
+20. Claude route: sampling parameters are stripped; Gemini keeps them.
 
 The tests never assert user-specific paths or account data; workspace paths are
 temporary directories created at runtime.
@@ -335,6 +341,11 @@ development, set `AGY_DIRECT_ENDPOINT`, `AGY_DIRECT_AICODE_ENDPOINT`, and
 `AGY_DIRECT_TOKEN` to a mock. Do not install the marketplace plugin into your
 own omp while developing unless you mean to go live.
 
+Set these variables in the environment of the process you start, never on
+`process.env` inside a script. Workers inherit the startup environment, so a
+script that spawns `helper-worker.ts` directly does not pass on what it set
+itself, and the helper then runs live with the real credential.
+
 ## Residual risks / known gaps
 
 - Direct use of Antigravity credentials outside the official runtime violates
@@ -352,8 +363,8 @@ own omp while developing unless you mean to go live.
   wire behavior without a version bump; rerun the parity lever after agy
   updates and on suspicion.
 - Version drift: UA/CL/TLS constants are pinned to agy 1.6.1.
-- Token refresh is not persisted back; OAuth refresh uses Go's default client
-  (HTTP/2-capable), not the pinned http/1.1 transport.
+- Token refresh is not persisted back; OAuth refresh uses a copy of Go's default
+  transport (HTTP/2-capable), not the pinned http/1.1 transport.
 - Non-Windows credential stores (macOS Keychain / Linux Secret Service) are not
   implemented; the file fallback is used.
 - Linux agy ACP sent no `X-Aicode-Account-Track` header in the captured ACP run;

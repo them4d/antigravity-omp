@@ -1,0 +1,44 @@
+name: helper-check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/helper-check.yml
+      - plugins/antigravity/helper/**
+      - plugins/antigravity/helper.wasm.br
+      - plugins/antigravity/wasm_exec.js
+  pull_request:
+    paths:
+      - .github/workflows/helper-check.yml
+      - plugins/antigravity/helper/**
+      - plugins/antigravity/helper.wasm.br
+      - plugins/antigravity/wasm_exec.js
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/antigravity/helper
+    steps:
+      - uses: actions/checkout@v4
+
+      # Any Go >= 1.21 works: it switches to the toolchain named in go.mod.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: bash build.sh
+
+      - name: Check the committed build output
+        run: git diff --exit-code -- ../helper.wasm.br ../wasm_exec.js

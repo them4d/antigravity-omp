@@ -1,6 +1,3 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-
-# Helper binaries: built by helper/build.sh or downloaded from the release pinned in helper.lock.json.
-plugins/antigravity/bin/

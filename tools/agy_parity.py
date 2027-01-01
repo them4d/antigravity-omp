@@ -305,7 +305,6 @@ def main() -> int:
                 "AGY_DIRECT_ENDPOINT": "{cloud}",
                 "AGY_DIRECT_AICODE_ENDPOINT": "{aicode}",
                 "AGY_DIRECT_TOKEN": "test-token",
-                **({"AGY_DIRECT_HELPER": os.environ["AGY_DIRECT_HELPER"]} if "AGY_DIRECT_HELPER" in os.environ else {}),
             },
             workspace,
             args.timeout,

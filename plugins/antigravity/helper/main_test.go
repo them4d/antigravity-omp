@@ -63,6 +63,7 @@ func TestRefreshLockedSelectsOAuthClient(t *testing.T) {
 			defer func() { tokenEndpoint = prev }()
 
 			tm := &tokenManager{
+				client:  newOAuthClient(nil),
 				refresh: "old-refresh",
 				unified: tc.unified,
 			}

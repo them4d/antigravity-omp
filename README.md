@@ -25,7 +25,7 @@ Install the plugin:
 /marketplace install antigravity@antigravity-omp
 ```
 
-Restart omp. On first use, the plugin downloads its helper from this repository's releases and verifies its sha256.
+Restart omp. The plugin includes everything it needs and downloads nothing on first use.
 
 ## Use
 

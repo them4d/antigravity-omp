@@ -1,26 +1,22 @@
 """Offline integration tests for the antigravity-omp direct Antigravity provider.
 
 Every test talks only to local mock HTTP servers (AGY_DIRECT_ENDPOINT,
-AGY_DIRECT_AICODE_ENDPOINT, AGY_DIRECT_HELPER_BASE_URL) and uses a fake
-AGY_DIRECT_TOKEN. No real Antigravity/Google credentials or endpoints are
-touched. Run with:
+AGY_DIRECT_AICODE_ENDPOINT) and uses a fake AGY_DIRECT_TOKEN. No real
+Antigravity/Google credentials or endpoints are touched. Run with:
 
     python -m unittest discover -s tests -v
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
-import platform
 import queue
 import re
 import shutil
 import socket
 import struct
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -33,7 +29,7 @@ from typing import Callable
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXTENSION_DIR = REPO_ROOT / "plugins" / "antigravity"
 EXTENSION_PATH = EXTENSION_DIR / "index.ts"
-HELPER_LOCK_PATH = EXTENSION_DIR / "helper.lock.json"
+HELPER_BRIDGE_PATH = REPO_ROOT / "tests" / "helper_stdio.ts"
 OMP_BIN = os.environ.get("OMP_BIN", "omp")
 AICODE_PREFIX = "/aicode"
 
@@ -61,37 +57,6 @@ EXPECTED_GET_HEADER_ORDER = [
 ]
 
 LOAD_CODE_ASSIST_BODY = {"metadata": {"ideType": "ANTIGRAVITY"}}
-
-
-def node_platform() -> str:
-    if sys.platform == "win32":
-        return "win32"
-    if sys.platform == "darwin":
-        return "darwin"
-    return "linux"
-
-
-def node_arch() -> str:
-    machine = platform.machine().lower()
-    if machine in ("amd64", "x86_64", "x64"):
-        return "x64"
-    if machine in ("arm64", "aarch64"):
-        return "arm64"
-    return machine
-
-
-def helper_asset() -> dict:
-    lock = json.loads(HELPER_LOCK_PATH.read_text(encoding="utf8"))
-    return lock["assets"][f"{node_platform()}-{node_arch()}"]
-
-
-def locked_helper() -> Path | None:
-    """The bin/ helper the extension would use: present and matching helper.lock.json."""
-    asset = helper_asset()
-    path = EXTENSION_DIR / "bin" / asset["name"]
-    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == asset["sha256"]:
-        return path
-    return None
 
 
 def thinking_level_for(model_id: str) -> int:
@@ -331,58 +296,14 @@ class MockCloud:
         return env
 
 
-class ReleaseServer:
-    """Local stand-in for GitHub release downloads: serves one asset under /dl/<tag>/<name>."""
-
-    def __init__(self, tag: str, name: str, data: bytes) -> None:
-        self.path = f"/dl/{tag}/{name}"
-        self.data = data
-        self.hits: list[str] = []
-        self._server: ThreadingHTTPServer | None = None
-
-    def __enter__(self) -> "ReleaseServer":
-        release = self
-
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def log_message(self, *args: object) -> None:
-                pass
-
-            def do_GET(self) -> None:
-                release.hits.append(self.path)
-                status, out = (200, release.data) if self.path == release.path else (404, b"not found")
-                self.send_response(status)
-                self.send_header("Content-Type", "application/octet-stream")
-                self.send_header("Content-Length", str(len(out)))
-                self.end_headers()
-                self.wfile.write(out)
-
-        self._server = QuietHTTPServer(("127.0.0.1", 0), Handler)
-        threading.Thread(target=self._server.serve_forever, daemon=True).start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-
-    @property
-    def base_url(self) -> str:
-        assert self._server is not None
-        return f"http://127.0.0.1:{self._server.server_address[1]}/dl"
-
-
 class HelperProcess:
-    """Drives the helper's stdio JSON-lines protocol directly."""
-
-    def __init__(self, helper: Path, env: dict[str, str]) -> None:
+    def __init__(self, env: dict[str, str]) -> None:
         self.process = subprocess.Popen(
-            [str(helper)],
+            [OMP_BIN, str(HELPER_BRIDGE_PATH)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            env=env,
+            env={**env, "BUN_BE_BUN": "1"},
             text=True,
         )
         self.lines: queue.Queue[str] = queue.Queue()
@@ -393,10 +314,13 @@ class HelperProcess:
         for line in self.process.stdout:
             self.lines.put(line)
 
-    def request(self, message: dict, timeout: float = 60) -> dict:
+    def send(self, message: dict) -> None:
         assert self.process.stdin is not None
         self.process.stdin.write(json.dumps(message) + "\n")
         self.process.stdin.flush()
+
+    def request(self, message: dict, timeout: float = 60) -> dict:
+        self.send(message)
         deadline = time.monotonic() + timeout
         while True:
             reply = json.loads(self.lines.get(timeout=max(0.1, deadline - time.monotonic())))
@@ -426,7 +350,6 @@ class OmpSandbox:
         self.agent_dir: Path | None = None
 
     def __enter__(self) -> "OmpSandbox":
-        # A helper launched from a copied extension can outlive omp for a moment on Windows.
         self._tmp = tempfile.TemporaryDirectory(prefix="agy-direct-test-", ignore_cleanup_errors=True)
         self.root = Path(self._tmp.name)
         self.workspace = self.root / "workspace"
@@ -446,22 +369,14 @@ class OmpSandbox:
         path.write_text(content, encoding="utf8")
         return path
 
-    def copy_extension_without_bin(self) -> Path:
+    def copy_extension(self) -> Path:
         assert self.root is not None
-        target = self.root / "extension"
-        target.mkdir()
-        for name in ("index.ts", "agy-system-prompt.txt", "helper.lock.json"):
-            shutil.copy2(EXTENSION_DIR / name, target / name)
-        return target
+        return shutil.copytree(EXTENSION_DIR, self.root / "extension")
 
     def env(self) -> dict[str, str]:
         assert self.agent_dir is not None
         env = self.cloud.helper_env()
         env["PI_CODING_AGENT_DIR"] = str(self.agent_dir)
-        # Keep helper cache isolated from the user's ~/.omp/cache and never fall through to GitHub.
-        env["AGY_DIRECT_HELPER_CACHE_DIR"] = str(self.root / "helper-cache")
-        env["AGY_DIRECT_HELPER_BASE_URL"] = self.cloud.endpoint + "/releases"
-        env.pop("AGY_DIRECT_HELPER", None)
         env.pop("OMP_PROFILE", None)
         env.update(self.extra_env)
         return env
@@ -602,15 +517,6 @@ class OmpSandbox:
 
 class AntigravityDirectTests(unittest.TestCase):
     maxDiff = None
-
-    def setUp(self) -> None:
-        helper = locked_helper()
-        if helper is None:
-            self.skipTest(
-                "no helper in plugins/antigravity/bin/ matching helper.lock.json; "
-                "run plugins/antigravity/helper/build.sh"
-            )
-        self.helper = helper
 
     def assert_signed_int64_string(self, value: object) -> None:
         self.assertIsInstance(value, str)
@@ -956,7 +862,7 @@ class AntigravityDirectTests(unittest.TestCase):
     def run_project_with_retry(self, first: tuple[int, dict]) -> list[dict]:
         ok = {"cloudaicompanionProject": "mock-project", "currentTier": {"id": "free-tier"}, "paidTier": {"id": "paid"}}
         with MockCloud(load_code_assist_script=[first, (200, ok)]) as cloud:
-            helper = HelperProcess(self.helper, cloud.helper_env())
+            helper = HelperProcess(cloud.helper_env())
             try:
                 message = helper.request({"id": 1, "op": "project"})
             finally:
@@ -985,7 +891,7 @@ class AntigravityDirectTests(unittest.TestCase):
     def test_helper_stream_makes_one_attempt_and_reports_google_error(self) -> None:
         error = json.dumps({"error": {"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"}})
         with MockCloud(stream=lambda index, body: (429, error)) as cloud:
-            helper = HelperProcess(self.helper, cloud.helper_env())
+            helper = HelperProcess(cloud.helper_env())
             try:
                 message = helper.request({"id": 1, "op": "stream", "body": "{}"})
             finally:
@@ -997,7 +903,7 @@ class AntigravityDirectTests(unittest.TestCase):
 
     def test_helper_boot_sequence_matches_agy(self) -> None:
         with MockCloud() as cloud:
-            helper = HelperProcess(self.helper, cloud.helper_env())
+            helper = HelperProcess(cloud.helper_env())
             try:
                 self.assertEqual(helper.request({"id": 1, "op": "project"}).get("project"), "mock-project")
                 self.assertEqual(helper.request({"id": 2, "op": "roster"}).get("type"), "result")
@@ -1083,32 +989,16 @@ class AntigravityDirectTests(unittest.TestCase):
         env["AGY_DIRECT_AICODE_ENDPOINT"] = f"https://127.0.0.1:{port}"
         env["AGY_DIRECT_TOKEN"] = "test-token"
         env.pop("AGY_DIRECT_PROJECT", None)
-        process = subprocess.Popen(
-            [str(self.helper)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            text=True,
-        )
+        helper = HelperProcess(env)
         try:
-            assert process.stdin is not None
-            process.stdin.write(json.dumps({"id": 1, "op": "project"}) + "\n")
-            process.stdin.flush()
+            helper.send({"id": 1, "op": "project"})
             done.wait(timeout=10)
         finally:
             try:
                 listener.close()
             except OSError:
                 pass
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-            for pipe in (process.stdin, process.stdout, process.stderr):
-                if pipe is not None:
-                    pipe.close()
+            helper.close()
         self.assertTrue(captured, "helper did not send a TLS ClientHello")
         hello = captured[0]
         self.assertGreaterEqual(len(hello), 5)
@@ -1238,52 +1128,6 @@ class AntigravityDirectTests(unittest.TestCase):
             self.assertNotIn("gpt-oss-120b-medium", result.stdout)
             self.assertNotIn("gemini-4-carbon", result.stdout)
             self.assertIn("gemini-4-neon", result.stdout)
-
-    def run_with_downloaded_helper(
-        self, data: bytes, *, seed_stale: bool = False
-    ) -> tuple[subprocess.CompletedProcess[str], list[str], str | None, bool, bool, ReleaseServer]:
-        """Runs omp from a copy of the extension with no bin/, downloading into the isolated tag cache."""
-        lock = json.loads(HELPER_LOCK_PATH.read_text(encoding="utf8"))
-        asset = helper_asset()
-        with MockCloud() as cloud, OmpSandbox(cloud) as box, ReleaseServer(lock["tag"], asset["name"], data) as release:
-            assert box.root is not None
-            extension = box.copy_extension_without_bin()
-            cache_root = box.root / "helper-cache"
-            stale_dir = cache_root / "helper-000000000000"
-            if seed_stale:
-                stale_dir.mkdir(parents=True, exist_ok=True)
-                (stale_dir / "old").write_bytes(b"stale")
-            box.extra_env["AGY_DIRECT_HELPER_BASE_URL"] = release.base_url
-            result = box.run("Reply with exactly PONG.", extra_args=["--thinking", "low"], extension=extension / "index.ts")
-            tag_dir = cache_root / lock["tag"]
-            cached = sorted(path.name for path in tag_dir.iterdir()) if tag_dir.exists() else []
-            installed = tag_dir / asset["name"]
-            digest = hashlib.sha256(installed.read_bytes()).hexdigest() if installed.exists() else None
-            return result, cached, digest, (extension / "bin").exists(), stale_dir.exists(), release
-
-    def test_helper_downloads_from_release_and_verifies_sha256(self) -> None:
-        asset = helper_asset()
-        result, cached, digest, bin_exists, stale_exists, release = self.run_with_downloaded_helper(
-            self.helper.read_bytes(), seed_stale=True
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("PONG", result.stdout)
-        self.assertEqual(cached, [asset["name"]])
-        self.assertEqual(digest, asset["sha256"])
-        self.assertFalse(bin_exists)
-        self.assertFalse(stale_exists)
-        self.assertEqual(release.hits, [release.path])
-
-    def test_tampered_helper_download_is_rejected(self) -> None:
-        tampered = bytearray(self.helper.read_bytes())
-        tampered[len(tampered) // 2] ^= 0xFF
-        result, cached, _, bin_exists, _, release = self.run_with_downloaded_helper(bytes(tampered))
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn("PONG", result.stdout)
-        self.assertIn("sha256", result.stdout + result.stderr)
-        self.assertEqual(cached, [])
-        self.assertFalse(bin_exists)
-        self.assertIn(release.path, release.hits)
 
     def test_models_expose_pricing_and_status(self) -> None:
         roster = make_roster([
@@ -1527,8 +1371,7 @@ class AntigravityDirectTests(unittest.TestCase):
     def test_claude_route_strips_sampling_params(self) -> None:
         roster = make_roster(["claude-sonnet-5-5-medium", "gemini-4-neon-low"])
         with MockCloud(roster=roster) as cloud, OmpSandbox(cloud) as box:
-            ext_dir = box.copy_extension_without_bin()
-            ext_file = ext_dir / "index.ts"
+            ext_file = box.copy_extension() / "index.ts"
             # Inline a sampling-option injector inside a temp copy so omp loads a single extension module.
             source = ext_file.read_text(encoding="utf8")
             marker = "export default function antigravityDirectExtension(pi: any): void {"
@@ -1554,7 +1397,6 @@ class AntigravityDirectTests(unittest.TestCase):
                 "}\n"
             )
             ext_file.write_text(source, encoding="utf8")
-            box.extra_env["AGY_DIRECT_HELPER"] = str(self.helper)
             r_claude = box.run(
                 "Reply with exactly PONG.",
                 model="antigravity/claude-sonnet-5-5",

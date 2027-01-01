@@ -1,10 +1,10 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -44,25 +43,12 @@ var (
 )
 
 type inMsg struct {
-	ID           int64  `json:"id"`
-	Op           string `json:"op"`
-	Body         string `json:"body,omitempty"`
-	Endpoint     string `json:"endpoint,omitempty"`
-	Target       int64  `json:"target,omitempty"`
-	TrajectoryID string `json:"trajectoryId,omitempty"`
-}
-
-var outMu sync.Mutex
-
-func emit(v any) {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return
-	}
-	data = append(data, '\n')
-	outMu.Lock()
-	_, _ = os.Stdout.Write(data)
-	outMu.Unlock()
+	ID           int64
+	Op           string
+	Body         string
+	Endpoint     string
+	Target       int64
+	TrajectoryID string
 }
 
 func emitError(id int64, status int, message string) {
@@ -92,13 +78,13 @@ func normalizeEndpoint(endpoint string) string {
 // every host; the telemetry tokens only appear when the server force-disables data
 // collection, and host_path only in ACP mode.
 func buildUserAgent() string {
-	osType := runtime.GOOS
+	osType := hostOS()
 	switch osType {
 	case "windows", "linux", "darwin":
 	default:
 		osType = "linux"
 	}
-	arch := runtime.GOARCH
+	arch := hostArch()
 	switch arch {
 	case "amd64", "arm64":
 	default:
@@ -110,10 +96,12 @@ func buildUserAgent() string {
 	)
 }
 
-func newCloudClient() *http.Client {
+func newCloudClient(roots *x509.CertPool) *http.Client {
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
+		Proxy:       http.ProxyFromEnvironment,
+		DialContext: dialHost,
 		TLSClientConfig: &tls.Config{
+			RootCAs:    roots,
 			MinVersion: tls.VersionTLS12,
 			NextProtos: []string{"http/1.1"},
 		},
@@ -123,6 +111,14 @@ func newCloudClient() *http.Client {
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 300 * time.Second,
 	}
+	return &http.Client{Transport: transport}
+}
+
+// http.DefaultClient would use Bun's fetch on js/wasm, and with it Bun's TLS fingerprint.
+func newOAuthClient(roots *x509.CertPool) *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialHost
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots}
 	return &http.Client{Transport: transport}
 }
 
@@ -138,6 +134,7 @@ type storedToken struct {
 }
 
 type tokenManager struct {
+	client    *http.Client
 	mu        sync.Mutex
 	loaded    bool
 	fromStore bool
@@ -202,7 +199,7 @@ func (tm *tokenManager) refreshLocked(ctx context.Context) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := tm.client.Do(req)
 	if err != nil {
 		return fmt.Errorf("token refresh request failed: %w", err)
 	}
@@ -703,9 +700,9 @@ func (s *service) handleStream(ctx context.Context, m inMsg) {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			emit(map[string]any{
-				"id":   m.ID,
-				"type": "chunk",
-				"b64":  base64.StdEncoding.EncodeToString(buf[:n]),
+				"id":    m.ID,
+				"type":  "chunk",
+				"bytes": buf[:n],
 			})
 		}
 		if readErr != nil {
@@ -789,36 +786,13 @@ func (s *service) handle(ctx context.Context, m inMsg) {
 }
 
 func main() {
+	roots := hostRoots()
 	svc := &service{
-		tokens:     &tokenManager{},
-		cloud:      newCloudClient(),
+		tokens:     &tokenManager{client: newOAuthClient(roots)},
+		cloud:      newCloudClient(roots),
 		aicode:     endpointFrom("", "AGY_DIRECT_AICODE_ENDPOINT", defaultAicodeEndpoint),
 		projects:   make(map[string]*projectCall),
 		aicodeDone: make(chan struct{}),
 	}
-	scanner := bufio.NewScanner(os.Stdin)
-	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
-	baseCtx, cancelAll := context.WithCancel(context.Background())
-	defer cancelAll()
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
-		var m inMsg
-		if err := json.Unmarshal(line, &m); err != nil {
-			continue
-		}
-		go svc.handle(baseCtx, m)
-	}
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "helper stdin read error: %v\n", err)
-	}
-	cancelAll()
-	streamCancels.Range(func(_, value any) bool {
-		if cancel, ok := value.(context.CancelFunc); ok {
-			cancel()
-		}
-		return true
-	})
+	serve(func(m inMsg) { svc.handle(context.Background(), m) })
 }
