@@ -566,6 +566,7 @@ class AntigravityDirectTests(unittest.TestCase):
                 ["contents", "systemInstruction", "tools", "labels", "generationConfig", "sessionId"],
             )
             labels = inner["labels"]
+            self.assertEqual(list(labels), sorted(labels))
             self.assertEqual(labels["model_enum"], "MODEL_PLACEHOLDER_M185")
             self.assertEqual(labels["trajectory_source"], "CORTEX_TRAJECTORY_SOURCE_CLI")
             self.assertEqual(labels["last_step_index"], "0")

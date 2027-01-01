@@ -9,16 +9,12 @@ NODE="${NODE:-node}"
 cd "$(dirname "$0")"
 
 GOTOOLCHAIN="$(awk '$1 == "toolchain" { print $2 }' go.mod)"
-export GOTOOLCHAIN
+export GOTOOLCHAIN GOOS=js GOARCH=wasm CGO_ENABLED=0
 unset GOFLAGS GOEXPERIMENT GOWASM
-# Call the pinned toolchain directly: an older launcher panics on a GOEXPERIMENT it does not know.
-GOROOT="$("$GO" env GOROOT)"
-export GOROOT GOOS=js GOARCH=wasm CGO_ENABLED=0
-export GOEXPERIMENT=nojsonv2 # Go 1.28's json v2 adds 0.9 MB
 
 # -checklinkname=0: host_js.go sets an unexported crypto/tls variable.
 trap 'rm -f helper.wasm' EXIT
-"$GOROOT/bin/go" build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -checklinkname=0" -o helper.wasm .
+"$GO" build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -checklinkname=0" -o helper.wasm .
 
 # Brotli output varies with the library version, so a file that already holds this build stays.
 "$NODE" -e '
@@ -30,6 +26,6 @@ if (!fs.existsSync(out) || !zlib.brotliDecompressSync(fs.readFileSync(out)).equa
 	fs.writeFileSync(out, zlib.brotliCompressSync(wasm, { params }));
 }
 '
-cp "$GOROOT/lib/wasm/wasm_exec.js" ../wasm_exec.js
+cp "$("$GO" env GOROOT)/lib/wasm/wasm_exec.js" ../wasm_exec.js
 chmod 644 ../helper.wasm.br ../wasm_exec.js
 echo "helper.wasm.br and wasm_exec.js are up to date"

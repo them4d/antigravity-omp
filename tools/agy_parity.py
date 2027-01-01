@@ -1,8 +1,9 @@
 """Wire-parity check: the installed official agy vs omp + the agy-direct helper.
 
 Runs both clients against the same kind of local mock and diffs what they send:
-User-Agent, header order, envelope/request key order, labels, generationConfig,
-sessionId JSON type, and the multiset of non-stream calls. Neither client reaches
+User-Agent, header order, envelope/request key order, labels and generationConfig
+(key order included), JSON spacing and escaping, sessionId JSON type, and the
+multiset of non-stream calls. Neither client reaches
 Google's model endpoints: agy is pointed at the mock with CLOUD_CODE_URL and
 AICODE_ENDPOINT_URL, omp with AGY_DIRECT_ENDPOINT / AGY_DIRECT_AICODE_ENDPOINT and a
 fake AGY_DIRECT_TOKEN in an isolated PI_CODING_AGENT_DIR. agy still authenticates
@@ -192,9 +193,18 @@ def session_id_type(raw: str) -> str:
     return f"{kind}/{'int64' if -(1 << 63) <= value < (1 << 63) else 'out-of-range'}"
 
 
+def json_format(raw: str) -> str:
+    # agy's protojson adds a space after every comma when agy's build number (`cl=`) is odd.
+    body = json.loads(raw)
+    for name, separators in (("compact", (",", ":")), ("space after commas", (", ", ":"))):
+        if json.dumps(body, ensure_ascii=False, separators=separators) == raw:
+            return name
+    return "other spacing, escaping or number format"
+
+
 def label_view(labels: dict) -> dict:
     view = {}
-    for key, value in sorted(labels.items()):
+    for key, value in labels.items():
         if key in RANDOM_LABELS:
             view[key] = "<uuid>" if UUID_RE.match(value) else ("<uuid>-N" if re.match(r"^[0-9a-f-]{36}-\d+$", value) else value)
         else:
@@ -215,6 +225,7 @@ def summarize(requests: list[dict]) -> dict:
         "labels": label_view(inner.get("labels") or {}),
         "generationConfig": inner.get("generationConfig"),
         "sessionId JSON type": session_id_type(first["raw"]) if first else None,
+        "JSON format": json_format(first["raw"]) if first else None,
         "agent stream count": len(streams),
         "cloud startup paths": sorted(
             Counter(
@@ -320,11 +331,13 @@ def main() -> int:
     print("== Wire parity (must match) ==")
     agy_summary, our_summary = summarize(agy), summarize(ours)
     for key in agy_summary:
-        if agy_summary[key] == our_summary[key]:
-            print(f"[SAME] {key}: {json.dumps(agy_summary[key])}")
+        # Compared as text: dicts are equal in any key order, but the wire is not.
+        agy_text, our_text = json.dumps(agy_summary[key]), json.dumps(our_summary[key])
+        if agy_text == our_text:
+            print(f"[SAME] {key}: {agy_text}")
         else:
             differences += 1
-            print(f"[DIFF] {key}\n    agy: {json.dumps(agy_summary[key])}\n    omp: {json.dumps(our_summary[key])}")
+            print(f"[DIFF] {key}\n    agy: {agy_text}\n    omp: {our_text}")
 
     print("\n== Known content gaps (reported, not failing) ==")
     agy_gaps, our_gaps = known_gaps(agy), known_gaps(ours)

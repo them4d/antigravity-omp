@@ -717,9 +717,12 @@ function buildRequestBody(args: {
 
 	state.usedClaude ||= rosterEntry?.apiProvider === "API_PROVIDER_ANTHROPIC_VERTEX";
 	state.usedNonGemini ||= rosterEntry?.modelProvider !== "MODEL_PROVIDER_GOOGLE";
+	const modelEnum = rosterEntry?.model;
+	// agy's protojson writes map keys sorted.
 	const labels: Record<string, string> = {
 		cascade_id: state.agentId,
 		last_step_index: String(step - 1),
+		...(typeof modelEnum === "string" && modelEnum.length > 0 && { model_enum: modelEnum }),
 		request_id: `${state.trajectoryId}-${requestIndex}`,
 		root_cascade_id: state.agentId,
 		trajectory_id: state.trajectoryId,
@@ -728,9 +731,6 @@ function buildRequestBody(args: {
 		used_claude_conservative: String(state.usedClaude),
 		used_non_gemini_model: String(state.usedNonGemini),
 	};
-	if (typeof rosterEntry?.model === "string" && rosterEntry.model.length > 0) {
-		labels.model_enum = rosterEntry.model;
-	}
 
 	const generationConfig: Record<string, any> = {};
 	const rosterMax = rosterEntry?.maxOutputTokens;

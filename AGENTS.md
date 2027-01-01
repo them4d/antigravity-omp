@@ -66,16 +66,16 @@ When you change anything users install, bump `version` in both
 ## Helper build and runtime
 
 - `helper/build.sh` builds the wasm with `GOOS=js GOARCH=wasm CGO_ENABLED=0
-  GOEXPERIMENT=nojsonv2 go build -trimpath -buildvcs=false
-  -ldflags="-s -w -buildid= -checklinkname=0"` (`GOTOOLCHAIN` = go.mod's
-  `toolchain` line) and copies that toolchain's `wasm_exec.js`. Windows and Linux
-  builds are byte-identical. `nojsonv2` saves 0.9 MB. Do not use the
-  `nethttpomithttp2` tag to save more: it changes the OAuth refresh ALPN.
+  go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -checklinkname=0"`
+  (`GOTOOLCHAIN` = go.mod's `toolchain` line) and copies that toolchain's
+  `wasm_exec.js`. Windows and Linux builds are byte-identical. `encoding/json`
+  runs on Go 1.28's default v2 engine, as in agy. Do not use the
+  `nethttpomithttp2` tag to save space: it changes the OAuth refresh ALPN.
 - Any Go ≥ 1.21 works as the launcher; it fetches go1.28rc1 itself.
   **Go 1.27.x does not reproduce agy's TLS ClientHello** (no GREASE ECH, sends
   `signature_algorithms_cert`, different curve order/key shares).
 - `build.sh` then compresses the wasm with Node's Brotli (`NODE` picks another
-  runtime): 10.5 MB becomes 2.0 MB, and the Worker unpacks it at startup. Brotli
+  runtime): 11.4 MB becomes 2.2 MB, and the Worker unpacks it at startup. Brotli
   output varies with the library version, so `build.sh` keeps a committed file that
   already unpacks to the same wasm.
 - After changing `helper/`, run `bash helper/build.sh` and commit `helper.wasm.br`
@@ -144,6 +144,12 @@ mock via `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL`, agy's own logs, and IDA.
   `userAgent` (`"antigravity"`), `requestType` (`"agent"`). `request` keys:
   `contents`, `systemInstruction`, `tools`, `labels`, `generationConfig`,
   `sessionId`.
+- agy writes this body with `protojson` (read statically from agy.exe, not
+  captured). It leaves `<`, `>` and `&` unescaped, as `JSON.stringify` does, and
+  sorts map keys, so `labels` are sent in key order. Google's build seeds
+  protojson's output jitter with agy's build number (`cl=`): an even number, such
+  as 1048171266, gives compact JSON; an odd one puts a space after every comma.
+  When you pin a new agy version with an odd number, the body must do the same.
 - `sessionId`: JSON **string** holding a uniformly random signed int64 (often
   negative), constant for the conversation.
 - One trajectory per omp session (state keyed by omp `sessionId` only); switching
@@ -316,8 +322,9 @@ it launches the real agy) runs `agy -p "Reply with exactly PONG." --no-server
 --model gemini-4-neon-low` with `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL` on a
 local mock, then omp+helper against a fresh mock (isolated
 `PI_CODING_AGENT_DIR`, `AGY_DIRECT_TOKEN=test-token`), and diffs UA, header
-order, envelope/request key order, labels, generationConfig, sessionId JSON
-type, and the Cloud Code non-stream call multiset. Known content gaps (system
+order, envelope/request key order, labels and generationConfig (key order
+included), JSON spacing and escaping, sessionId JSON type, and the Cloud Code
+non-stream call multiset. Known content gaps (system
 prompt, tools, user-message wrapping, AICode/ACL routing, checkpoint requests)
 are printed but do not fail. Exit 0 = parity, 1 = wire difference, 2 = a run
 failed. `--dump DIR` saves both captures with Authorization redacted. Rerun it
@@ -356,6 +363,8 @@ itself, and the helper then runs live with the real credential.
   omp features).
 - User messages are not wrapped in agy's `<USER_REQUEST>`/`<ADDITIONAL_METADATA>`.
 - No `requestType:"checkpoint"` / title requests; `last_execution_id` omitted.
+- Replayed `functionCall.args` keep the model's key order; agy's protojson
+  probably sorts them.
 - AICode traffic assumes the account is CCPA-routed to AICode (true for the
   user's account per agy's log); the order of the AICode boot calls was not
   captured.
