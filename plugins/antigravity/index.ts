@@ -2,7 +2,7 @@
  * Antigravity direct provider for omp.
  *
  * Speaks the same Cloud Code `v1internal:streamGenerateContent` wire protocol as
- * the installed Antigravity CLI (agy 1.6.1): same endpoint, headers, JSON
+ * the installed Antigravity CLI (agy 1.6.7): same endpoint, headers, JSON
  * envelope, SSE response envelope, and a Go 1.28 transport whose TLS ClientHello
  * (including GREASE ECH and the P-384 fallback key share) matches the CLI's.
  *

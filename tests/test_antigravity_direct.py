@@ -34,8 +34,8 @@ OMP_BIN = os.environ.get("OMP_BIN", "omp")
 AICODE_PREFIX = "/aicode"
 
 EXPECTED_UA_RE = re.compile(
-    r"^antigravity/cli/1\.6\.1 \(aidev_client; os_type=(?:windows|linux|darwin); "
-    r"arch=(?:amd64|arm64); cl=1048171266; auth_method=consumer\)$"
+    r"^antigravity/cli/1\.6\.7 \(aidev_client; os_type=(?:windows|linux|darwin); "
+    r"arch=(?:amd64|arm64); cl=1055525670; auth_method=consumer\)$"
 )
 
 EXPECTED_HEADER_ORDER = [

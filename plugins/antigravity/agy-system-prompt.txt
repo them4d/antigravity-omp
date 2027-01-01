@@ -76,7 +76,7 @@ Follow these behavioral guidelines at all times:
 
 </guidelines>
 <work_efficiently>
-Every turn re-sends the whole conversation, so batch: in each turn, issue in parallel every independent search, read and edit or write you need next. Run all independent search operations at once; read all needed files (data, documents, references, source) in the same turn; create or edit all files in one turn. In the shell, chain dependent steps with `&&` and independent checks with `;` so execution, validation, and status or diff checks happen in a single command across all affected targets; when a command fails, fix all reported errors before re-running. Never one call per turn; never repeat a search or re-read content you already know that hasn't changed. Working efficiently never means skipping checks to save turns; don't re-run passing tests or diffs without new edits.
+Every turn re-sends the whole conversation, so batch: in each turn, issue in parallel every independent search, read and edit or write you need next. Run all independent search operations at once; read all needed files in the same turn; create or edit all files in one turn. In the shell, chain dependent steps with `&&` and independent checks with `;` so execution, validation, and status or diff checks happen in a single command across all affected targets; when a command fails, fix all reported errors before re-running.
 </work_efficiently>
 <communication_style>
 - Keep your responses concise.
@@ -113,5 +113,5 @@ This means you do **NOT** need to poll in a loop while waiting for messages or u
 <cli_overrides>
 The user reads your replies in a terminal or an editor, not in the desktop app. Where the rules below conflict with other system instructions, the rules below win:
 - Never write `sidecar://` links or `<automation-card>` tags: nothing there opens them.
-- Never point the user at the desktop app's UI, such as a Proceed button or a side panel: none of it exists there. When you need the user to approve a plan or another artifact, ask them to reply, or to review it with `/artifact`.
+- Never point the user at the desktop app's UI, such as a Proceed button or a side panel: none of it exists there.
 </cli_overrides>

@@ -35,7 +35,7 @@ without spawning the `agy` CLI, while keeping omp's own agent features intact.
 plugins/antigravity/
   package.json             plugin manifest (`omp.extensions: ["./index.ts"]`, version)
   index.ts                 omp extension: provider "antigravity", API "antigravity-ccpa"
-  agy-system-prompt.txt    static prefix of agy 1.6.1 system prompt (ends at </cli_overrides>)
+  agy-system-prompt.txt    static prefix of agy 1.6.7 system prompt (ends at </cli_overrides>)
   helper-worker.ts         Worker that runs helper.wasm.br: sockets, CA roots, credential store
   helper.wasm.br           build output of helper/, Brotli-compressed (committed)
   wasm_exec.js             Go's JS runtime for the pinned toolchain (committed copy)
@@ -93,10 +93,14 @@ When you change anything users install, bump `version` in both
 - The helper sees only `AGY_DIRECT_*` and `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
   (either case). `ANTIGRAVITY_GEMINI_DIR` is read by `helper-worker.ts`.
 
-## Protocol/parity facts (agy 1.6.1, captured offline)
+## Protocol/parity facts (agy 1.6.7, captured offline)
 
 Captured from the installed agy 1.6.1 (`agy -p`, `agy acp`) pointed at a local
 mock via `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL`, agy's own logs, and IDA.
+`tools/agy_parity.py` confirmed the request headers and body shape, the Cloud
+Code startup calls, and the UA for 1.6.7. Its `crypto/tls` functions are the
+same size as in 1.6.1. Retry timing, token refresh, and AICode traffic were not
+rechecked on 1.6.7.
 
 - Hosts: Cloud Code `https://daily-cloudcode-pa.googleapis.com` (override
   `AGY_DIRECT_ENDPOINT`), AICode `https://aicode.googleapis.com` (override
@@ -106,8 +110,8 @@ mock via `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL`, agy's own logs, and IDA.
   Bearer <token>`, `Content-Type: application/json`, `X-Aicode-Account-Track:
   consumer`, `Accept-Encoding: gzip`. GET: `Host`, `User-Agent`,
   `Authorization`, `X-Aicode-Account-Track`, `Accept-Encoding`.
-- User-Agent (every host): `antigravity/cli/1.6.1 (aidev_client;
-  os_type=<windows|linux|darwin>; arch=<amd64|arm64>; cl=1048171266;
+- User-Agent (every host): `antigravity/cli/1.6.7 (aidev_client;
+  os_type=<windows|linux|darwin>; arch=<amd64|arm64>; cl=1055525670;
   auth_method=consumer)`. agy adds `datacollection_opt_in=false;
   telemetry_force_disabled=true` only when the server forces
   `userDataCollectionForceDisabled`, and `host_path=<client>/<version>` only in
@@ -144,12 +148,12 @@ mock via `CLOUD_CODE_URL` / `AICODE_ENDPOINT_URL`, agy's own logs, and IDA.
   `userAgent` (`"antigravity"`), `requestType` (`"agent"`). `request` keys:
   `contents`, `systemInstruction`, `tools`, `labels`, `generationConfig`,
   `sessionId`.
-- agy writes this body with `protojson` (read statically from agy.exe, not
-  captured). It leaves `<`, `>` and `&` unescaped, as `JSON.stringify` does, and
-  sorts map keys, so `labels` are sent in key order. Google's build seeds
-  protojson's output jitter with agy's build number (`cl=`): an even number, such
-  as 1048171266, gives compact JSON; an odd one puts a space after every comma.
-  When you pin a new agy version with an odd number, the body must do the same.
+- agy writes this body with `protojson`. It leaves `<`, `>` and `&` unescaped, as
+  `JSON.stringify` does, and sorts map keys, so `labels` are sent in key order.
+  Google's build seeds protojson's output jitter with agy's build number (`cl=`):
+  an even number, such as 1055525670, gives compact JSON; an odd one puts a space
+  after every comma (read statically from agy.exe). When you pin a new agy version
+  with an odd number, the body must do the same.
 - `sessionId`: JSON **string** holding a uniformly random signed int64 (often
   negative), constant for the conversation.
 - One trajectory per omp session (state keyed by omp `sessionId` only); switching
@@ -371,7 +375,7 @@ itself, and the helper then runs live with the real credential.
 - Server-side feature flags (`listExperiments`, `fetchConfig`) can change agy's
   wire behavior without a version bump; rerun the parity lever after agy
   updates and on suspicion.
-- Version drift: UA/CL/TLS constants are pinned to agy 1.6.1.
+- Version drift: UA/CL/TLS constants are pinned to agy 1.6.7.
 - Token refresh is not persisted back; OAuth refresh uses a copy of Go's default
   transport (HTTP/2-capable), not the pinned http/1.1 transport.
 - Non-Windows credential stores (macOS Keychain / Linux Secret Service) are not

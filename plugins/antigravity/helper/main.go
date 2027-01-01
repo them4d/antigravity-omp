@@ -26,8 +26,8 @@ const (
 	clientSecretB64        = "R09DU1BYLUs1OEZXUjQ4NkxkTEoxbUxCOHNYQzR6NnFEQWY="
 	unifiedOAuthClientID   = "884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com"
 	unifiedClientSecretB64 = "R09DU1BYLTlZUVdwRjdSV0RDMFFUZGotWXhLTXdSMFp0c1g="
-	agyClientVersion       = "1.6.1"
-	agyClientCL            = "1048171266"
+	agyClientVersion       = "1.6.7"
+	agyClientCL            = "1055525670"
 
 	// Retries can take ~110 s (see retryDelay); ops that wait on them get room for the whole budget.
 	cloudOpTimeout   = 150 * time.Second
@@ -74,7 +74,7 @@ func normalizeEndpoint(endpoint string) string {
 	return endpointFrom(endpoint, "AGY_DIRECT_ENDPOINT", defaultEndpoint)
 }
 
-// buildUserAgent returns agy 1.6.1's CLI User-Agent. agy sends this exact form on
+// buildUserAgent returns agy's CLI User-Agent. agy sends this exact form on
 // every host; the telemetry tokens only appear when the server force-disables data
 // collection, and host_path only in ACP mode.
 func buildUserAgent() string {
