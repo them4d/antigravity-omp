@@ -194,12 +194,18 @@ rechecked on 1.6.7.
   `You are omp's coding assistant.` -> 200, oh-my-pi#23253), so the plugin
   rewrites that phrase on the wire only (`sanitizeSystemPrompt`); placement and
   the rest of the text stay unchanged.
-- Retry (all hosts): up to 7 attempts on transport errors and
+- Who retries: omp retries a failed turn itself (10 times, visibly), so every
+  request a turn fails on gets one attempt: `streamGenerateContent`, and the
+  project and roster lookups when a turn makes them. Quota gets one too, because omp
+  polls it. The helper retries only where omp does not: the startup model list (op
+  `roster` with `retry`, within omp's 15 s discovery limit), the boot, AICode and
+  6-minute calls, and the ACL write.
+- agy's retry schedule, used there (all hosts): up to 7 attempts on transport errors and
   408/429/500/502/503/504, only before any body reaches the caller. Delay before
   attempt 2 is 4 s; then 6, 12, 24, 24, 24 s × uniform jitter [0.8, 1.2]; a
   larger `google.rpc.RetryInfo.retryDelay` in the error body wins. agy observed:
   503 → 0, 4.0, 9.0, 18.8, 38.9, 62.1, 81.7 s; 429 with `retryDelay "3s"` → 0,
-  4.0, 9.9, 24.1, 49.7, 73.8 s. Project/roster ops allow 150 s for the budget.
+  4.0, 9.9, 24.1, 49.7, 73.8 s. Boot calls allow 150 s for the budget.
 - SSE: events `data: {"response":{"candidates":[{"content":{"parts":[...]},
   "finishReason":...}],"usageMetadata":{...}}}`. Parts: `text`,
   `thought:true` + `thoughtSignature`, `functionCall`. Output maps to omp
@@ -268,7 +274,7 @@ PY
 ## Automated test suite
 
 `tests/test_antigravity_direct.py` is a standard-library Python `unittest`
-suite (20 offline tests; the real retry backoff takes about 10 s of the run). Run
+suite (21 offline tests; the real retry backoff takes about 10 s of the run). Run
 from the repo root:
 
 ```bash
@@ -298,8 +304,9 @@ own Bun (`BUN_BE_BUN=1 omp tests/helper_stdio.ts`). Tests:
 5. Claude labels + stickiness (omp RPC mode): Claude roster entry gives
    `used_claude*`/`used_non_gemini_model` "true" and `HIGH`; switching to Gemini
    keeps the trajectory, `sessionId`, and the "true" labels.
-6. Helper retry: 503 → 200 waits ≥ 3.5 s before attempt 2.
-7. Helper retry: 429 with `RetryInfo retryDelay "6s"` waits ≥ 5.9 s.
+6. Helper retry (startup model list): 503 → 200 waits ≥ 3.5 s before attempt 2.
+7. Helper retry (startup model list): 429 with `RetryInfo retryDelay "6s"` waits
+   ≥ 5.9 s.
 8. Helper boot: Cloud Code warmup counts, bodies, and phase order.
 9. TLS ClientHello shape: 1857-byte record, cipher order, extension list
    (incl. GREASE-ECH len 314), groups, key shares, ALPN `http/1.1`.
@@ -315,6 +322,7 @@ own Bun (`BUN_BE_BUN=1 omp tests/helper_stdio.ts`). Tests:
 18. Empty completion: retried once, then succeeds.
 19. First-event timeout: a stalled stream errors instead of hanging.
 20. Claude route: sampling parameters are stripped; Gemini keeps them.
+21. Project lookup fails once during a turn: omp retries it within 3 s.
 
 The tests never assert user-specific paths or account data; workspace paths are
 temporary directories created at runtime.

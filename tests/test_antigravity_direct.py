@@ -860,20 +860,19 @@ class AntigravityDirectTests(unittest.TestCase):
             acl_writes = [entry for entry in cloud.snapshot("aicode") if entry["path"] == "/v1internal:writeTrajectoryAcls"]
             self.assertEqual(len(acl_writes), 1)
 
-    def run_project_with_retry(self, first: tuple[int, dict]) -> list[dict]:
+    def run_model_list_with_retry(self, first: tuple[int, dict]) -> list[dict]:
         ok = {"cloudaicompanionProject": "mock-project", "currentTier": {"id": "free-tier"}, "paidTier": {"id": "paid"}}
         with MockCloud(load_code_assist_script=[first, (200, ok)]) as cloud:
             helper = HelperProcess(cloud.helper_env())
             try:
-                message = helper.request({"id": 1, "op": "project"})
+                message = helper.request({"id": 1, "op": "roster", "retry": True})
             finally:
                 helper.close()
             self.assertEqual(message.get("type"), "result", message)
-            self.assertEqual(message.get("project"), "mock-project")
             return [entry for entry in cloud.snapshot("cloud") if entry["path"] == "/v1internal:loadCodeAssist"]
 
     def test_helper_retries_transient_503_after_backoff(self) -> None:
-        attempts = self.run_project_with_retry((503, {"error": {"code": 503, "status": "UNAVAILABLE"}}))
+        attempts = self.run_model_list_with_retry((503, {"error": {"code": 503, "status": "UNAVAILABLE"}}))
         self.assertEqual([entry["status"] for entry in attempts[:2]], [503, 200])
         self.assertGreaterEqual(attempts[1]["time"] - attempts[0]["time"], 3.5)
 
@@ -885,9 +884,23 @@ class AntigravityDirectTests(unittest.TestCase):
                 "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "6s"}],
             }
         }
-        attempts = self.run_project_with_retry((429, error))
+        attempts = self.run_model_list_with_retry((429, error))
         self.assertEqual([entry["status"] for entry in attempts[:2]], [429, 200])
         self.assertGreaterEqual(attempts[1]["time"] - attempts[0]["time"], 5.9)
+
+    def test_turn_leaves_retries_to_omp(self) -> None:
+        unavailable = (503, {"error": {"code": 503, "status": "UNAVAILABLE"}})
+        with MockCloud() as cloud, OmpSandbox(cloud) as sandbox:
+            self.assertEqual(sandbox.run("Reply with exactly PONG.").stdout.strip(), "PONG")
+            # omp now has the model list cached, so the next turn itself looks up the project.
+            seen = len(cloud.snapshot("cloud"))
+            cloud.load_code_assist_script = [unavailable]
+            result = sandbox.run("Reply with exactly PONG.")
+            self.assertEqual(result.stdout.strip(), "PONG", result.stderr)
+            attempts = [entry for entry in cloud.snapshot("cloud")[seen:] if entry["path"] == "/v1internal:loadCodeAssist"]
+            self.assertEqual([entry["status"] for entry in attempts[:2]], [503, 200])
+            # omp retries within about 0.5 s, the helper would wait 4 s.
+            self.assertLess(attempts[1]["time"] - attempts[0]["time"], 3)
 
     def test_helper_stream_makes_one_attempt_and_reports_google_error(self) -> None:
         error = json.dumps({"error": {"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"}})

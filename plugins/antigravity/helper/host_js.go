@@ -69,6 +69,7 @@ func serve(handle func(inMsg)) {
 			Body:         str("body"),
 			Endpoint:     str("endpoint"),
 			TrajectoryID: str("trajectoryId"),
+			Retry:        msg.Get("retry").Truthy(),
 		}
 		if target := msg.Get("target"); !target.IsUndefined() {
 			m.Target = int64(target.Int())

@@ -29,8 +29,9 @@ const (
 	agyClientVersion       = "1.6.7"
 	agyClientCL            = "1055525670"
 
-	// Retries can take ~110 s (see retryDelay); ops that wait on them get room for the whole budget.
-	cloudOpTimeout   = 150 * time.Second
+	opTimeout        = 30 * time.Second
+	discoveryTimeout = 15 * time.Second  // omp gives up on a model list after 15 s
+	sideTimeout      = 150 * time.Second // the whole retry schedule takes ~110 s
 	periodicRefresh  = 6 * time.Minute
 	maxCloudAttempts = 7
 )
@@ -49,6 +50,7 @@ type inMsg struct {
 	Endpoint     string
 	Target       int64
 	TrajectoryID string
+	Retry        bool
 }
 
 func emitError(id int64, status int, message string) {
@@ -357,19 +359,20 @@ func (s *service) sendOnce(ctx context.Context, method, target string, body []by
 	return s.cloud.Do(req)
 }
 
-// send retries transport failures and transient statuses before any response
-// body reaches the caller, on agy's backoff schedule.
-func (s *service) send(ctx context.Context, method, target string, body []byte) (*http.Response, error) {
+// send makes up to `attempts` tries on transport failures and transient statuses,
+// before any response body reaches the caller, on agy's backoff schedule. Requests
+// that fail a model turn get one attempt: omp retries the turn itself.
+func (s *service) send(ctx context.Context, attempts int, method, target string, body []byte) (*http.Response, error) {
 	var lastErr error
 	var serverDelay time.Duration
-	for attempt := 1; attempt <= maxCloudAttempts; attempt++ {
+	for attempt := 1; attempt <= attempts; attempt++ {
 		if attempt > 1 {
 			delay := max(retryDelay(attempt-1), serverDelay)
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return nil, ctx.Err()
+				return nil, fmt.Errorf("%w after %d attempts: %w", ctx.Err(), attempt-1, lastErr)
 			case <-timer.C:
 			}
 		}
@@ -390,14 +393,17 @@ func (s *service) send(ctx context.Context, method, target string, body []byte) 
 		serverDelay = serverRetryDelay(errBody)
 		lastErr = fmt.Errorf("HTTP %d %s: %s", resp.StatusCode, http.StatusText(resp.StatusCode), errorText(errBody))
 	}
-	return nil, fmt.Errorf("request failed after %d attempts: %w", maxCloudAttempts, lastErr)
+	if attempts == 1 {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("request failed after %d attempts: %w", attempts, lastErr)
 }
 
 // fire sends a side request whose response agy does not need; failures are ignored.
 func (s *service) fire(method, target string, body []byte) {
-	ctx, cancel := context.WithTimeout(context.Background(), cloudOpTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), sideTimeout)
 	defer cancel()
-	resp, err := s.send(ctx, method, target, body)
+	resp, err := s.send(ctx, maxCloudAttempts, method, target, body)
 	if err != nil {
 		return
 	}
@@ -460,9 +466,9 @@ func extractPlanName(resp loadCodeAssistResponse) string {
 	return currentID
 }
 
-func (s *service) loadCodeAssist(ctx context.Context, endpoint string, body []byte) (loadCodeAssistResponse, error) {
+func (s *service) loadCodeAssist(ctx context.Context, attempts int, endpoint string, body []byte) (loadCodeAssistResponse, error) {
 	var out loadCodeAssistResponse
-	resp, err := s.send(ctx, http.MethodPost, endpoint+"/v1internal:loadCodeAssist", body)
+	resp, err := s.send(ctx, attempts, http.MethodPost, endpoint+"/v1internal:loadCodeAssist", body)
 	if err != nil {
 		return out, err
 	}
@@ -480,8 +486,8 @@ func (s *service) loadCodeAssist(ctx context.Context, endpoint string, body []by
 	return out, nil
 }
 
-func (s *service) discoverProject(ctx context.Context, endpoint string) (string, string, error) {
-	first, err := s.loadCodeAssist(ctx, endpoint, loadCodeAssistBody)
+func (s *service) discoverProject(ctx context.Context, attempts int, endpoint string) (string, string, error) {
+	first, err := s.loadCodeAssist(ctx, attempts, endpoint, loadCodeAssistBody)
 	if err != nil {
 		return "", "", err
 	}
@@ -494,7 +500,7 @@ func (s *service) discoverProject(ctx context.Context, endpoint string) (string,
 			"cloudaicompanionProject": project,
 			"metadata":                map[string]string{"ideType": "ANTIGRAVITY"},
 		})
-		if second, err := s.loadCodeAssist(ctx, endpoint, secondBody); err == nil {
+		if second, err := s.loadCodeAssist(ctx, attempts, endpoint, secondBody); err == nil {
 			if second.Project != "" {
 				project = second.Project
 			}
@@ -509,7 +515,7 @@ func (s *service) discoverProject(ctx context.Context, endpoint string) (string,
 	return project, plan, nil
 }
 
-func (s *service) ensureProjectWithPlan(ctx context.Context, endpoint string) (string, string, error) {
+func (s *service) ensureProjectWithPlan(ctx context.Context, attempts int, endpoint string) (string, string, error) {
 	if override := os.Getenv("AGY_DIRECT_PROJECT"); override != "" {
 		return override, "", nil
 	}
@@ -519,7 +525,7 @@ func (s *service) ensureProjectWithPlan(ctx context.Context, endpoint string) (s
 		call = &projectCall{done: make(chan struct{})}
 		s.projects[endpoint] = call
 		s.mu.Unlock()
-		call.project, call.plan, call.err = s.discoverProject(ctx, endpoint)
+		call.project, call.plan, call.err = s.discoverProject(ctx, attempts, endpoint)
 		if call.err != nil {
 			s.mu.Lock()
 			delete(s.projects, endpoint)
@@ -539,8 +545,8 @@ func (s *service) ensureProjectWithPlan(ctx context.Context, endpoint string) (s
 	}
 }
 
-func (s *service) ensureProject(ctx context.Context, endpoint string) (string, error) {
-	project, _, err := s.ensureProjectWithPlan(ctx, endpoint)
+func (s *service) ensureProject(ctx context.Context, attempts int, endpoint string) (string, error) {
+	project, _, err := s.ensureProjectWithPlan(ctx, attempts, endpoint)
 	return project, err
 }
 
@@ -621,7 +627,7 @@ func (s *service) writeTrajectoryACL(ctx context.Context, trajectoryID string) e
 	body, _ := json.Marshal(map[string]string{"trajectoryId": trajectoryID})
 	aclCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	resp, err := s.send(aclCtx, http.MethodPost, s.aicode+"/v1internal:writeTrajectoryAcls", body)
+	resp, err := s.send(aclCtx, maxCloudAttempts, http.MethodPost, s.aicode+"/v1internal:writeTrajectoryAcls", body)
 	if err != nil {
 		return err
 	}
@@ -633,9 +639,9 @@ func (s *service) writeTrajectoryACL(ctx context.Context, trajectoryID string) e
 	return nil
 }
 
-func (s *service) roster(ctx context.Context, endpoint, project string) (string, error) {
+func (s *service) roster(ctx context.Context, attempts int, endpoint, project string) (string, error) {
 	body, _ := json.Marshal(map[string]string{"project": project})
-	resp, err := s.send(ctx, http.MethodPost, endpoint+"/v1internal:fetchAvailableModels", body)
+	resp, err := s.send(ctx, attempts, http.MethodPost, endpoint+"/v1internal:fetchAvailableModels", body)
 	if err != nil {
 		return "", err
 	}
@@ -650,9 +656,9 @@ func (s *service) roster(ctx context.Context, endpoint, project string) (string,
 	return string(data), nil
 }
 
-func (s *service) quota(ctx context.Context, endpoint, project string) (string, error) {
+func (s *service) quota(ctx context.Context, attempts int, endpoint, project string) (string, error) {
 	body, _ := json.Marshal(map[string]string{"project": project})
-	resp, err := s.send(ctx, http.MethodPost, endpoint+"/v1internal:retrieveUserQuotaSummary", body)
+	resp, err := s.send(ctx, attempts, http.MethodPost, endpoint+"/v1internal:retrieveUserQuotaSummary", body)
 	if err != nil {
 		return "", err
 	}
@@ -721,43 +727,47 @@ func (s *service) handleStream(ctx context.Context, m inMsg) {
 }
 
 func (s *service) handle(ctx context.Context, m inMsg) {
+	attempts, timeout := 1, opTimeout
+	if m.Retry {
+		attempts, timeout = maxCloudAttempts, discoveryTimeout
+	}
 	switch m.Op {
 	case "ping":
 		emit(map[string]any{"id": m.ID, "type": "result", "ok": true})
 	case "project":
-		reqCtx, cancel := context.WithTimeout(ctx, cloudOpTimeout)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		project, err := s.ensureProject(reqCtx, normalizeEndpoint(m.Endpoint))
+		project, err := s.ensureProject(reqCtx, attempts, normalizeEndpoint(m.Endpoint))
 		if err != nil {
 			emitError(m.ID, 0, err.Error())
 			return
 		}
 		emit(map[string]any{"id": m.ID, "type": "result", "project": project})
 	case "roster":
-		reqCtx, cancel := context.WithTimeout(ctx, cloudOpTimeout)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		endpoint := normalizeEndpoint(m.Endpoint)
-		project, err := s.ensureProject(reqCtx, endpoint)
+		project, err := s.ensureProject(reqCtx, attempts, endpoint)
 		if err != nil {
 			emitError(m.ID, 0, err.Error())
 			return
 		}
-		raw, err := s.roster(reqCtx, endpoint, project)
+		raw, err := s.roster(reqCtx, attempts, endpoint, project)
 		if err != nil {
 			emitError(m.ID, 0, err.Error())
 			return
 		}
 		emit(map[string]any{"id": m.ID, "type": "result", "raw": raw})
 	case "quota":
-		reqCtx, cancel := context.WithTimeout(ctx, cloudOpTimeout)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		endpoint := normalizeEndpoint(m.Endpoint)
-		project, plan, err := s.ensureProjectWithPlan(reqCtx, endpoint)
+		project, plan, err := s.ensureProjectWithPlan(reqCtx, attempts, endpoint)
 		if err != nil {
 			emitError(m.ID, 0, err.Error())
 			return
 		}
-		raw, err := s.quota(reqCtx, endpoint, project)
+		raw, err := s.quota(reqCtx, attempts, endpoint, project)
 		if err != nil {
 			emitError(m.ID, 0, err.Error())
 			return

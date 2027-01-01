@@ -220,23 +220,23 @@ function collectHiddenRosterIds(parsed: Record<string, any>): Set<string> {
 }
 
 let rosterCache: { endpoint: string; promise: Promise<RosterPayload> } | null = null;
-function getRosterPayload(ep: string): Promise<RosterPayload> {
+function getRosterPayload(ep: string, retry: boolean): Promise<RosterPayload> {
 	if (!rosterCache || rosterCache.endpoint !== ep) {
-		const promise = helper
-			.request("roster", { endpoint: ep })
-			.then(msg => {
-				try {
-					const parsed = JSON.parse(msg.raw || "{}");
-					if (!parsed || typeof parsed !== "object") return { models: {}, hiddenIds: new Set<string>() };
-					const models =
-						parsed.models && typeof parsed.models === "object" ? (parsed.models as Record<string, any>) : {};
-					return { models, hiddenIds: collectHiddenRosterIds(parsed) };
-				} catch {
-					return { models: {}, hiddenIds: new Set<string>() };
-				}
-			})
-			.catch(() => ({ models: {}, hiddenIds: new Set<string>() }));
+		const promise = helper.request("roster", { endpoint: ep, retry }).then(msg => {
+			try {
+				const parsed = JSON.parse(msg.raw || "{}");
+				if (!parsed || typeof parsed !== "object") return { models: {}, hiddenIds: new Set<string>() };
+				const models =
+					parsed.models && typeof parsed.models === "object" ? (parsed.models as Record<string, any>) : {};
+				return { models, hiddenIds: collectHiddenRosterIds(parsed) };
+			} catch {
+				return { models: {}, hiddenIds: new Set<string>() };
+			}
+		});
 		rosterCache = { endpoint: ep, promise };
+		promise.catch(() => {
+			if (rosterCache?.promise === promise) rosterCache = null;
+		});
 	}
 	return rosterCache.promise;
 }
@@ -1286,7 +1286,7 @@ async function runStream(stream: any, model: any, context: any, options: any): P
 	try {
 		const ep = endpoint();
 		const project = await getProject(ep);
-		const { models: roster } = await getRosterPayload(ep);
+		const { models: roster } = await getRosterPayload(ep, false);
 		let effort = pickEffort(model, options);
 		const explicitRosterEntry = roster?.[String(model?.id ?? "")];
 		if (explicitRosterEntry) {
@@ -1603,7 +1603,8 @@ interface ProviderModel {
 // families with pricing, names, context windows, and default effort levels.
 // Effort SKUs (`<family>-<effort>`) are grouped under one model ID.
 async function fetchDynamicRosterModels(): Promise<ProviderModel[]> {
-	const { models: roster, hiddenIds } = await getRosterPayload(endpoint());
+	// omp waits 5 minutes before it asks for a failed model list again, so retry here.
+	const { models: roster, hiddenIds } = await getRosterPayload(endpoint(), true);
 	const families = new Map<string, RosterFamily>();
 	for (const [key, entry] of Object.entries(roster || {})) {
 		if (!entry || typeof entry !== "object") continue;
@@ -1862,13 +1863,7 @@ export default function antigravityDirectExtension(pi: any): void {
 			return stream;
 		},
 		models: [],
-		fetchDynamicModels: async () => {
-			try {
-				return await fetchDynamicRosterModels();
-			} catch {
-				return [];
-			}
-		},
+		fetchDynamicModels: fetchDynamicRosterModels,
 		usage: {
 			id: PROVIDER_ID,
 			cacheVersion: 1,
